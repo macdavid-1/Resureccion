@@ -231,13 +231,82 @@ def test_unusable_citations_are_dropped_not_linked(chat_setup):
     assert "Claim one" in answer["text"] and "two" in answer["text"]
 
 
+def test_a_run_can_hold_several_chats_that_each_keep_their_own_thread(chat_setup):
+    """The chat screen's model: many conversations per run, every one resumable."""
+    client, headers, sid, rid = chat_setup
+    client.app.state.chat_model = _ChatModel()
+
+    # A report's conversation keeps the report id as its chat id.
+    res = client.get(f"/api/chats/{rid}?session_id={sid}", headers=headers)
+    assert res.status_code == 200, res.text
+    assert res.json()["chat"]["report_id"] == rid
+
+    first = client.post(
+        "/api/chats", headers=headers, json={"session_id": sid}
+    )
+    assert first.status_code == 200, first.text
+    chat_a = first.json()["chat"]["id"]
+    # The run's latest report is the starting point of a new chat.
+    assert first.json()["chat"]["report_id"] == rid
+    second = client.post("/api/chats", headers=headers, json={"session_id": sid})
+    chat_b = second.json()["chat"]["id"]
+    assert chat_a != chat_b
+
+    for chat_id, question in ((chat_a, "Who buys the first one?"), (chat_b, "What price?") ):
+        turn = client.post(
+            f"/api/chats/{chat_id}", headers=headers, json={"message": question}
+        )
+        assert turn.status_code == 200, turn.text
+        assert len(turn.json()["messages"]) == 2
+
+    # Each thread resumes with its own history, and the list shows both.
+    a = client.get(f"/api/chats/{chat_a}", headers=headers).json()["chat"]
+    b = client.get(f"/api/chats/{chat_b}", headers=headers).json()["chat"]
+    assert [m["role"] for m in a["messages"]] == ["owner", "analyst"]
+    assert a["messages"][0]["text"] == "Who buys the first one?"
+    assert "What price?" not in [m["text"] for m in a["messages"]]
+    assert b["messages"][0]["text"] == "What price?"
+    assert "Who buys the first one?" not in [m["text"] for m in b["messages"]]
+    assert a["title"].startswith("Who buys")
+    assert b["title"] == "What price?"
+    assert a["session_id"] == sid and a["session_name"]
+
+    listed = client.get("/api/chats", headers=headers).json()["chats"]
+    ids = {c["id"] for c in listed}
+    assert {rid, chat_a, chat_b} <= ids
+    per_run = client.get(f"/api/chats?session_id={sid}", headers=headers).json()["chats"]
+    assert {c["id"] for c in per_run} == {rid, chat_a, chat_b}
+    assert all(c["message_count"] for c in per_run if c["id"] != rid)
+
+    # Deleting one conversation leaves the others alone.
+    assert client.delete(f"/api/chats/{chat_b}", headers=headers).status_code == 200
+    assert client.get(f"/api/chats/{chat_b}", headers=headers).status_code == 404
+    assert client.get(f"/api/chats/{chat_a}", headers=headers).status_code == 200
+
+
+def test_a_chat_can_target_an_older_run_report(chat_setup):
+    client, headers, sid, rid = chat_setup
+    made = client.post(
+        "/api/chats", headers=headers, json={"session_id": sid, "report_id": rid}
+    )
+    assert made.status_code == 200, made.text
+    missing = client.post(
+        "/api/chats", headers=headers,
+        json={"session_id": sid, "report_id": "deadbeefdeadbeef"},
+    )
+    assert missing.status_code == 404
+    assert client.post("/api/chats", headers=headers, json={"session_id": "nope"}).status_code == 404
+
+
 def test_chat_messages_table_is_versioned(db):
     with db.read() as conn:
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(report_chat_messages)").fetchall()}
-    assert {"session_id", "report_id", "role", "text", "created_at", "meta"} <= cols
+        chat_cols = {r["name"] for r in conn.execute("PRAGMA table_info(chats)").fetchall()}
+    assert {"session_id", "report_id", "chat_id", "role", "text", "created_at", "meta"} <= cols
+    assert {"id", "session_id", "report_id", "title", "created_at", "updated_at"} <= chat_cols
     with db.read() as conn:
         version = conn.execute("SELECT version FROM schema_version").fetchone()["version"]
-    assert version == 10
+    assert version == 11
 
 
 def test_report_markdown_is_json_serialisable_with_chat_meta(chat_setup):

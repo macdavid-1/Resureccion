@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -128,6 +129,28 @@ def link_citations(
 
 
 @dataclass
+class Chat:
+    """One conversation with the analyst, attached to a research run."""
+
+    id: str
+    session_id: str
+    report_id: str
+    title: str
+    created_at: str
+    updated_at: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "session_id": self.session_id,
+            "report_id": self.report_id,
+            "title": self.title,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass
 class ChatMessage:
     id: int
     report_id: str
@@ -136,11 +159,13 @@ class ChatMessage:
     text: str
     created_at: str
     meta: dict[str, Any] = field(default_factory=dict)
+    chat_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "report_id": self.report_id,
+            "chat_id": self.chat_id,
             "session_id": self.session_id,
             "role": self.role,
             "text": self.text,
@@ -150,22 +175,143 @@ class ChatMessage:
 
 
 class ChatStore:
-    """The owner↔analyst conversation attached to one report.
+    """The owner↔analyst conversations of a research run.
 
-    Durable and ordered: `id` is autoincrement, so history is exactly the
-    order it happened in, across restarts.
+    A run can hold many conversations; each has its own durable thread
+    (`chats`), and messages are ordered by autoincrement id so history is
+    exactly the order it happened in, across restarts.
+
+    A conversation started from a report keeps that report's id as its own id,
+    which is what earlier versions of the app stored — so every existing report
+    thread is simply "the report's chat" and keeps working, including the mini
+    sessions bound to it.
     """
 
     def __init__(self, db: Any) -> None:
         self.db = db
 
-    def list(self, session_id: str, report_id: str) -> list[ChatMessage]:
+    # ------------------------------------------------------------- chats
+    def create(
+        self, session_id: str, *, report_id: str = "", title: str = "", chat_id: str = ""
+    ) -> Chat:
+        now = iso_now()
+        cid = chat_id or uuid.uuid4().hex[:20]
+        with self.db.tx() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO chats (id, session_id, report_id, title, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (cid, session_id, report_id, title, now, now),
+            )
+            row = conn.execute("SELECT * FROM chats WHERE id = ?", (cid,)).fetchone()
+        return self._chat(row)
+
+    def ensure(self, session_id: str, chat_id: str, *, report_id: str = "") -> Chat:
+        """The chat with this id, created if this is the first message."""
+        existing = self.get(chat_id)
+        if existing is not None:
+            return existing
+        return self.create(session_id, report_id=report_id, chat_id=chat_id)
+
+    def get(self, chat_id: str) -> Chat | None:
+        with self.db.read() as conn:
+            row = conn.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
+        return self._chat(row) if row else None
+
+    def list_chats(
+        self, session_id: str | None = None, *, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """Chats newest-first, with the size and the last line of each thread."""
+        q = (
+            "SELECT c.*, COUNT(m.id) AS message_count, MAX(m.created_at) AS last_at"
+            " FROM chats c LEFT JOIN report_chat_messages m ON m.chat_id = c.id"
+        )
+        params: list[Any] = []
+        if session_id:
+            q += " WHERE c.session_id = ?"
+            params.append(session_id)
+        q += " GROUP BY c.id ORDER BY c.updated_at DESC, c.created_at DESC LIMIT ?"
+        params.append(int(limit))
+        with self.db.read() as conn:
+            rows = conn.execute(q, params).fetchall()
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                item = self._chat(row).to_dict()
+                item["message_count"] = int(row["message_count"] or 0)
+                last = conn.execute(
+                    "SELECT role, text FROM report_chat_messages WHERE chat_id = ?"
+                    " ORDER BY id DESC LIMIT 1",
+                    (item["id"],),
+                ).fetchone()
+                item["last_message"] = (
+                    {"role": str(last["role"]), "text": str(last["text"])[:240]}
+                    if last else None
+                )
+                item["last_at"] = row["last_at"]
+                out.append(item)
+        return out
+
+    def touch(self, chat_id: str, *, title: str | None = None) -> None:
+        """Mark activity; the first question names an untitled chat."""
+        with self.db.tx() as conn:
+            if title:
+                conn.execute(
+                    "UPDATE chats SET updated_at = ?, title = CASE WHEN title = '' THEN ? ELSE title END"
+                    " WHERE id = ?",
+                    (iso_now(), title[:120], chat_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE chats SET updated_at = ? WHERE id = ?", (iso_now(), chat_id)
+                )
+
+    def delete(self, chat_id: str) -> None:
+        with self.db.tx() as conn:
+            conn.execute("DELETE FROM report_chat_messages WHERE chat_id = ?", (chat_id,))
+            conn.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
+
+    # ---------------------------------------------------------- messages
+    def list_chat(self, chat_id: str) -> list[ChatMessage]:
         with self.db.read() as conn:
             rows = conn.execute(
-                "SELECT * FROM report_chat_messages WHERE session_id = ? AND report_id = ? ORDER BY id",
-                (session_id, report_id),
+                "SELECT * FROM report_chat_messages WHERE chat_id = ? ORDER BY id",
+                (chat_id,),
             ).fetchall()
         return [self._row(r) for r in rows]
+
+    def add_chat(
+        self,
+        session_id: str,
+        chat_id: str,
+        *,
+        role: str,
+        text: str,
+        meta: dict[str, Any] | None = None,
+        report_id: str = "",
+    ) -> ChatMessage:
+        if role not in ("owner", "analyst"):
+            raise ValueError(f"invalid chat role {role!r}")
+        self.ensure(session_id, chat_id, report_id=report_id)
+        with self.db.tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO report_chat_messages"
+                " (session_id, report_id, chat_id, role, text, created_at, meta)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (session_id, report_id, chat_id, role, text, iso_now(), json.dumps(meta or {})),
+            )
+            row_id = int(cur.lastrowid)
+            row = conn.execute(
+                "SELECT * FROM report_chat_messages WHERE id = ?", (row_id,)
+            ).fetchone()
+            conn.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (iso_now(), chat_id))
+        return self._row(row)
+
+    # ------------------------------------------- legacy report-thread API
+    # A report's conversation IS a chat whose id is the report id. Keeping the
+    # old signatures means the report endpoints and mini sessions did not have
+    # to change when chats became first-class.
+    def list(self, session_id: str, report_id: str) -> list[ChatMessage]:
+        self.ensure(session_id, report_id, report_id=report_id)
+        return self.list_chat(report_id)
 
     def add(
         self,
@@ -176,19 +322,20 @@ class ChatStore:
         text: str,
         meta: dict[str, Any] | None = None,
     ) -> ChatMessage:
-        if role not in ("owner", "analyst"):
-            raise ValueError(f"invalid chat role {role!r}")
-        with self.db.tx() as conn:
-            cur = conn.execute(
-                "INSERT INTO report_chat_messages (session_id, report_id, role, text, created_at, meta)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (session_id, report_id, role, text, iso_now(), json.dumps(meta or {})),
-            )
-            row_id = int(cur.lastrowid)
-            row = conn.execute(
-                "SELECT * FROM report_chat_messages WHERE id = ?", (row_id,)
-            ).fetchone()
-        return self._row(row)
+        return self.add_chat(
+            session_id, report_id, role=role, text=text, meta=meta, report_id=report_id
+        )
+
+    @staticmethod
+    def _chat(row: Any) -> Chat:
+        return Chat(
+            id=str(row["id"]),
+            session_id=str(row["session_id"]),
+            report_id=str(row["report_id"] or ""),
+            title=str(row["title"] or ""),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
 
     @staticmethod
     def _row(row: Any) -> ChatMessage:
@@ -199,6 +346,7 @@ class ChatStore:
         return ChatMessage(
             id=int(row["id"]),
             report_id=str(row["report_id"]),
+            chat_id=str(row["chat_id"] or row["report_id"]),
             session_id=str(row["session_id"]),
             role=str(row["role"]),
             text=str(row["text"]),
@@ -207,7 +355,7 @@ class ChatStore:
         )
 
 
-def chat_dossier(state: Any, session_id: str, report: Any) -> dict[str, Any]:
+def chat_dossier(state: Any, session_id: str, report: Any | None) -> dict[str, Any]:
     """The whole research record for a conversation, from an app-state object.
 
     Shared by the report chat and by mini sessions, so both always see exactly
@@ -281,7 +429,7 @@ def _phase_outputs(checkpoints: Any, session_id: str, order: list[str]) -> dict[
 
 def build_chat_dossier(
     session_id: str,
-    report: Any,
+    report: Any | None,
     *,
     sessions: Any,
     candidates: Any,
@@ -309,16 +457,19 @@ def build_chat_dossier(
     huge the model reads it; the only bound is the model's context window.
     """
     session = sessions.require(session_id)
+    # A conversation started against a run that has not delivered a report yet
+    # is still a conversation about that run: the record below is the same.
     model_json: dict[str, Any] = {}
-    try:
-        model_json = reports.read_model_json(report) or {}
-    except Exception:
-        model_json = {}
     body = ""
-    try:
-        body = str(reports.read_markdown(report) or "")
-    except Exception:
-        body = ""
+    if report is not None:
+        try:
+            model_json = reports.read_model_json(report) or {}
+        except Exception:
+            model_json = {}
+        try:
+            body = str(reports.read_markdown(report) or "")
+        except Exception:
+            body = ""
 
     evidence_rows: list[dict[str, Any]] = []
     for ev in browser_evidence.list(session_id, limit=10_000_000):
@@ -444,14 +595,18 @@ def build_chat_dossier(
             "parent_session_id": getattr(session, "parent_session_id", None),
             "created_at": session.created_at,
         },
-        "report": {
-            "id": report.id,
-            "title": report.title,
-            "kind": report.kind,
-            "created_at": report.created_at,
-            "markdown": body,
-            "meta": report.meta or {},
-        },
+        "report": (
+            {
+                "id": report.id,
+                "title": report.title,
+                "kind": report.kind,
+                "created_at": report.created_at,
+                "markdown": body,
+                "meta": report.meta or {},
+            }
+            if report is not None
+            else None
+        ),
         # The structured record the report was built from: opportunities,
         # competitors, consumer intelligence, the candidate ledger, the
         # evidence appendix, finalist dossiers, the adjacent ledger.

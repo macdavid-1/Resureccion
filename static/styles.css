@@ -666,6 +666,38 @@ table.rt tr:last-child td { border-bottom: none; }
   .chat-bubble { max-width: 92%; }
 }
 
+/* The report conversation on its own screen: it owns the viewport instead of
+   sharing a scroll with the report above it. */
+.chat-screen { min-height: calc(100vh - 240px); }
+.chat-screen .chat-log { flex: 1 1 auto; max-height: none; }
+
+/* Previous conversations + the run picker of "New chat": both are plain
+   lists of rows, the same shape the reports list uses. */
+.chat-list, .chat-picker { margin-bottom: 10px; }
+.chat-list {
+  border: 1px solid var(--line); border-radius: var(--r);
+  background: var(--bg-panel); overflow: hidden; max-height: 46vh; overflow-y: auto;
+}
+.chat-list-h {
+  font-size: 0.68rem; letter-spacing: 0.14em; text-transform: uppercase;
+  color: var(--text-3); padding: 10px 14px 6px;
+}
+.chat-list-row {
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  padding: 11px 14px; border-top: 1px solid var(--line); cursor: pointer;
+}
+.chat-list-row:first-child { border-top: none; }
+.chat-list-row:active, .chat-list-row:hover { background: var(--bg-inset); }
+.chat-list-row.active { background: var(--bg-inset); box-shadow: inset 2px 0 0 var(--accent-bright); }
+.chat-list-main { min-width: 0; }
+.chat-list-title {
+  font-size: 0.86rem; font-weight: 600; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.chat-list-sub { font-size: 0.7rem; color: var(--text-3); margin-top: 3px; }
+.chat-list-empty { padding: 14px; font-size: 0.8rem; color: var(--text-3); }
+.chat-pick-hint { padding: 0 14px 8px; font-size: 0.76rem; color: var(--text-3); }
+
 details.sect { border: 1px solid var(--line); border-radius: var(--r); margin: 10px 0; background: var(--bg-panel); }
 details.sect > summary {
   list-style: none; cursor: pointer; padding: 13px 14px;

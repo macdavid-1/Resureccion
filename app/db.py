@@ -19,7 +19,7 @@ from pathlib import Path
 
 from app.config import Config, get_config
 
-_SCHEMA_VERSION = 10
+_SCHEMA_VERSION = 11
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -474,16 +474,31 @@ CREATE INDEX IF NOT EXISTS idx_memory_kind ON market_memory(kind, captured_at);
 -- Owner↔analyst conversation about a delivered report. Durable and ordered:
 -- every question and answer is kept verbatim and re-sent on each turn, so the
 -- thread ("that one", "the second option") keeps its meaning across restarts.
+-- A conversation with the analyst. Chats belong to a research RUN (session)
+-- and may point at the report the conversation started from; a run can have
+-- as many as the owner wants, each with its own thread.
+CREATE TABLE IF NOT EXISTS chats (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES research_sessions(id),
+    report_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chats_session ON chats(session_id, updated_at);
+
 CREATE TABLE IF NOT EXISTS report_chat_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL REFERENCES research_sessions(id),
     report_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL DEFAULT '',
     role TEXT NOT NULL,
     text TEXT NOT NULL,
     created_at TEXT NOT NULL,
     meta TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_chat_report ON report_chat_messages(session_id, report_id, id);
+CREATE INDEX IF NOT EXISTS idx_chat_thread ON report_chat_messages(chat_id, id);
 
 -- Mini sessions: focused, self-directed work started from a report
 -- conversation (a live price check, a niche nobody measured). Not bound by
@@ -589,7 +604,24 @@ class Database:
             scols = {r["name"] for r in conn.execute("PRAGMA table_info(research_sessions)").fetchall()}
             if scols and "parent_session_id" not in scols:
                 conn.execute("ALTER TABLE research_sessions ADD COLUMN parent_session_id TEXT")
+            # v10->v11: conversations became first-class (a run can have many),
+            # so messages carry the thread they belong to. Existing report
+            # threads become one chat each, keyed by their report id.
+            mcols = {r["name"] for r in conn.execute("PRAGMA table_info(report_chat_messages)").fetchall()}
+            if mcols and "chat_id" not in mcols:
+                conn.execute(
+                    "ALTER TABLE report_chat_messages ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''"
+                )
             conn.executescript(_SCHEMA)
+            if mcols:
+                conn.execute(
+                    "UPDATE report_chat_messages SET chat_id = report_id WHERE chat_id = ''"
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO chats (id, session_id, report_id, title, created_at, updated_at)"
+                    " SELECT report_id, session_id, report_id, '', MIN(created_at), MAX(created_at)"
+                    " FROM report_chat_messages GROUP BY session_id, report_id"
+                )
             # v4->v5: prune old live-view frames for databases created earlier.
             # (New databases get the table fresh; nothing to migrate.)
             row = conn.execute("SELECT version FROM schema_version").fetchone()

@@ -575,6 +575,30 @@ def _chat_dossier(st: Any, session_id: str, report: Any) -> dict:
     return chat_dossier(st, session_id, report)
 
 
+def _chat_by_id(st: Any, chat_id: str) -> Any:
+    from app.report_chat import ChatStore
+
+    return ChatStore(st.db).get(chat_id)
+
+
+def _chat_or_404(request: Request, chat_id: str) -> Any:
+    """One conversation, whatever the research run it belongs to."""
+    chat = _chat_by_id(_st(request), chat_id)
+    if chat is None:
+        raise HTTPException(status_code=404, detail="chat not found")
+    return chat
+
+
+class NewChatRequest(BaseModel):
+    session_id: str
+    report_id: str = ""
+    title: str = ""
+
+
+class ChatTurnRequest(BaseModel):
+    message: str = ""
+
+
 def _report_or_404(request: Request, session_id: str, report_id: str) -> Any:
     _session_or_404(request, session_id)
     rep = _st(request).reports.get(session_id, report_id)
@@ -601,16 +625,37 @@ async def ask_report_chat(
 ) -> dict:
     """Ask the analyst a question about this report, in the ongoing thread.
 
-    The model receives the ENTIRE research record (every capture, candidate,
-    verification, note, reasoning line, screenshot, earlier run and the report
-    itself, nothing summarised) plus the whole conversation so far, so
-    follow-ups keep their meaning. Answers are prose, grounded the same way the
-    report is: citations resolve to real evidence or are dropped.
+    The report's conversation IS a chat (its id is the report id), so this is
+    the older door to the same room the chat screen uses.
     """
     _auth(request)
     st = _st(request)
     rep = _report_or_404(request, session_id, report_id)
-    question = (body.message or "").strip()
+    return await _chat_turn(
+        st, session_id, chat_id=report_id, report=rep, message=body.message or ""
+    )
+
+
+async def _chat_turn(
+    st: Any,
+    session_id: str,
+    *,
+    chat_id: str,
+    report: Any,
+    message: str,
+) -> dict:
+    """One owner turn in one conversation, and the analyst's answer.
+
+    The model receives the ENTIRE research record (every capture, candidate,
+    verification, note, reasoning line, screenshot, earlier run and the report
+    itself, nothing summarised) plus this thread's whole conversation, so
+    follow-ups keep their meaning. Answers are prose, grounded the same way the
+    report is: citations resolve to real evidence or are dropped.
+
+    `chat_id` is also the mini-session scope: a report's chat keeps the report
+    id, so mini sessions started before chats existed are still found.
+    """
+    question = (message or "").strip()
     if not question:
         raise HTTPException(status_code=400, detail="message is required")
     if len(question) > 8_000:
@@ -619,28 +664,34 @@ async def ask_report_chat(
     from app.report_chat import ChatStore, answer, extract_mini_session, link_citations
 
     chats = ChatStore(st.db)
-    # A mini session for this report is WORKING: a message typed into the same
-    # conversation goes to it, and its answer arrives in the thread when it is
-    # done. Nothing starts, stops or queues: the message is delivered as it is
-    # typed, on the mini session's next step.
+    chats.ensure(session_id, chat_id, report_id=getattr(report, "id", "") or "")
+    # A mini session in this conversation is WORKING: a message typed into the
+    # same thread goes to it, and its answer arrives when it is done. Nothing
+    # starts, stops or queues: it is delivered on its next step.
     minis = getattr(st, "mini_sessions", None)
     if minis is not None:
-        delivered_to = minis.deliver_owner_message(report_id, question)
+        delivered_to = minis.deliver_owner_message(chat_id, question)
         if delivered_to:
-            chats.add(session_id, report_id, role="owner", text=question)
+            chats.add_chat(session_id, chat_id, role="owner", text=question)
+            chats.touch(chat_id, title=question)
             return {
-                "report_id": report_id,
+                "chat": chats.get(chat_id).to_dict() if chats.get(chat_id) else None,
+                "chat_id": chat_id,
+                "report_id": report.id if report is not None else "",
                 "delivered_to_mini_session": delivered_to,
-                "messages": [m.to_dict() for m in chats.list(session_id, report_id)],
+                "messages": [m.to_dict() for m in chats.list_chat(chat_id)],
             }
-    history = chats.list(session_id, report_id)
-    owner_msg = chats.add(session_id, report_id, role="owner", text=question)
+    history = chats.list_chat(chat_id)
+    owner_msg = chats.add_chat(session_id, chat_id, role="owner", text=question)
+    # An untitled conversation is named after the question that opened it.
+    chats.touch(chat_id, title=question)
     st.events.append(
         session_id, level="info", actor="owner", action="report_question_asked",
-        detail={"report_id": report_id, "chars": len(question)},
+        detail={"report_id": getattr(report, "id", "") or chat_id,
+                "chat_id": chat_id, "chars": len(question)},
     )
 
-    dossier = await run_in_threadpool(_chat_dossier, st, session_id, rep)
+    dossier = await run_in_threadpool(_chat_dossier, st, session_id, report)
     model = getattr(st, "chat_model", None)
     owned_client = None
     if model is None:
@@ -665,7 +716,7 @@ async def ask_report_chat(
     except asyncio.TimeoutError as exc:
         st.events.append(
             session_id, level="warn", actor="model", action="report_question_timeout",
-            detail={"report_id": report_id, "timeout_seconds": timeout},
+            detail={"chat_id": chat_id, "timeout_seconds": timeout},
         )
         raise HTTPException(
             status_code=504,
@@ -677,7 +728,7 @@ async def ask_report_chat(
     except Exception as exc:
         st.events.append(
             session_id, level="warn", actor="model", action="report_question_failed",
-            detail={"report_id": report_id, "error": f"{type(exc).__name__}: {exc}"[:300]},
+            detail={"chat_id": chat_id, "error": f"{type(exc).__name__}: {exc}"[:300]},
         )
         raise HTTPException(
             status_code=502,
@@ -712,7 +763,10 @@ async def ask_report_chat(
         try:
             started_mini = minis.start(
                 session_id=session_id,
-                report_id=report_id,
+                # The conversation is the mini session's scope. A report's chat
+                # uses the report id, which is exactly what older versions
+                # stored, so existing mini sessions stay reachable.
+                report_id=chat_id,
                 goal=mini_request["goal"],
                 title=mini_request.get("title") or "",
             )
@@ -724,24 +778,189 @@ async def ask_report_chat(
         except Exception as exc:
             st.events.append(
                 session_id, level="warn", actor="agent", action="mini_session_start_failed",
-                detail={"report_id": report_id, "error": f"{type(exc).__name__}: {exc}"[:300]},
+                detail={"chat_id": chat_id, "error": f"{type(exc).__name__}: {exc}"[:300]},
             )
-    analyst_msg = chats.add(
-        session_id, report_id, role="analyst", text=linked, meta=meta,
+    analyst_msg = chats.add_chat(
+        session_id, chat_id, role="analyst", text=linked, meta=meta,
     )
     st.events.append(
         session_id, level="info", actor="agent", action="report_question_answered",
-        detail={"report_id": report_id, "chars": len(linked), "citations": len(cited)},
+        detail={"chat_id": chat_id, "chars": len(linked), "citations": len(cited)},
     )
     body_out: dict[str, Any] = {
-        "report_id": report_id,
+        "chat_id": chat_id,
+        "report_id": getattr(report, "id", "") or "",
+        "chat": (chats.get(chat_id).to_dict() if chats.get(chat_id) else None),
         "question": owner_msg.to_dict(),
         "answer": analyst_msg.to_dict(),
-        "messages": [m.to_dict() for m in chats.list(session_id, report_id)],
+        "messages": [m.to_dict() for m in chats.list_chat(chat_id)],
     }
     if started_mini is not None:
         body_out["mini_session"] = started_mini.to_dict()
     return body_out
+
+
+# ------------------------------------------------------------------- chats
+# A chat is one conversation with the analyst about one research run. The run
+# can hold as many as the owner wants; the chat screen lists them all, opens
+# any of them, and starts a new one against the run it is pointed at.
+def _chat_payload(st: Any, chat: Any, *, messages: bool = True) -> dict[str, Any]:
+    item = chat.to_dict()
+    try:
+        session = st.sessions.require(chat.session_id)
+        item["session_name"] = session.name or ""
+        item["session_status"] = session.status
+        item["session_prompt"] = (session.prompt or session.objective or "")[:400]
+    except Exception:
+        item["session_name"] = ""
+        item["session_status"] = ""
+    report = None
+    if chat.report_id:
+        try:
+            report = st.reports.get(chat.session_id, chat.report_id)
+        except Exception:
+            report = None
+    item["report_title"] = getattr(report, "title", "") or ""
+    if messages:
+        from app.report_chat import ChatStore
+
+        rows = ChatStore(st.db).list_chat(chat.id)
+        item["messages"] = [m.to_dict() for m in rows]
+        item["message_count"] = len(rows)
+    return item
+
+
+@router.get("/chats")
+async def list_chats(request: Request, session_id: str | None = None) -> dict:
+    """Every conversation, newest first — the chat screen's history list."""
+    _auth(request)
+    st = _st(request)
+    from app.report_chat import ChatStore
+
+    rows = ChatStore(st.db).list_chats(session_id)
+    out = []
+    for row in rows:
+        item = dict(row)
+        try:
+            session = st.sessions.require(item["session_id"])
+            item["session_name"] = session.name or ""
+            item["session_status"] = session.status
+        except Exception:
+            item["session_name"] = ""
+            item["session_status"] = ""
+        item["report_title"] = ""
+        if item.get("report_id"):
+            try:
+                rep = st.reports.get(item["session_id"], item["report_id"])
+                item["report_title"] = getattr(rep, "title", "") or ""
+            except Exception:
+                pass
+        out.append(item)
+    return {"chats": out}
+
+
+@router.post("/chats")
+async def create_chat(body: NewChatRequest, request: Request) -> dict:
+    """Start a new conversation against a research run.
+
+    The run is the connection: the analyst answers from that run's whole
+    record. When the owner does not name a report, the run's latest report is
+    used as the starting point, so the conversation has the delivered write-up
+    in hand.
+    """
+    _auth(request)
+    st = _st(request)
+    _session_or_404(request, body.session_id)
+    report_id = (body.report_id or "").strip()
+    if not report_id:
+        try:
+            latest = st.reports.latest(body.session_id)
+            report_id = latest.id if latest is not None else ""
+        except Exception:
+            report_id = ""
+    elif st.reports.get(body.session_id, report_id) is None:
+        raise HTTPException(status_code=404, detail="report not found")
+    from app.report_chat import ChatStore
+
+    chat = ChatStore(st.db).create(
+        body.session_id, report_id=report_id, title=body.title.strip()[:120]
+    )
+    st.events.append(
+        body.session_id, level="info", actor="owner", action="chat_created",
+        detail={"chat_id": chat.id, "report_id": report_id},
+    )
+    return {"chat": _chat_payload(st, chat)}
+
+
+@router.get("/chats/{chat_id}")
+async def get_chat(chat_id: str, request: Request, session_id: str | None = None) -> dict:
+    """One conversation and its complete thread (this is how a chat resumes).
+
+    A report's conversation keeps the report id as its chat id, and it may not
+    have a row yet — the first message creates it. Naming the run lets the chat
+    screen open a report's conversation before it has ever been used.
+    """
+    _auth(request)
+    st = _st(request)
+    chat = _chat_by_id(st, chat_id)
+    if chat is None and session_id:
+        from app.report_chat import ChatStore
+
+        if st.reports.get(session_id, chat_id) is not None:
+            chat = ChatStore(st.db).ensure(session_id, chat_id, report_id=chat_id)
+    if chat is None:
+        raise HTTPException(status_code=404, detail="chat not found")
+    payload = _chat_payload(st, chat)
+    minis: list[dict[str, Any]] = []
+    store = getattr(st, "mini_sessions", None)
+    if store is not None:
+        try:
+            minis = [m.to_dict() for m in store.list(chat.session_id, chat_id)]
+        except Exception:
+            minis = []
+    payload["mini_sessions"] = minis
+    return {"chat": payload}
+
+
+@router.post("/chats/{chat_id}")
+async def ask_chat(chat_id: str, body: ChatTurnRequest, request: Request) -> dict:
+    """Ask the analyst in this conversation, continuing its thread."""
+    _auth(request)
+    st = _st(request)
+    chat = _chat_or_404(request, chat_id)
+    if chat.report_id:
+        rep = st.reports.get(chat.session_id, chat.report_id)
+    else:
+        rep = None
+    out = await _chat_turn(
+        st, chat.session_id, chat_id=chat.id, report=rep, message=body.message or ""
+    )
+    fresh = _chat_or_404(request, chat_id)
+    out["chat"] = _chat_payload(st, fresh, messages=False)
+    return out
+
+
+@router.delete("/chats/{chat_id}")
+async def delete_chat(chat_id: str, request: Request) -> dict:
+    _auth(request)
+    st = _st(request)
+    chat = _chat_or_404(request, chat_id)
+    from app.report_chat import ChatStore
+
+    ChatStore(st.db).delete(chat.id)
+    return {"deleted": chat.id}
+
+
+@router.get("/chats/{chat_id}/mini-sessions")
+async def list_chat_mini_sessions(chat_id: str, request: Request) -> dict:
+    """The mini sessions this conversation has run, newest first."""
+    _auth(request)
+    st = _st(request)
+    chat = _chat_or_404(request, chat_id)
+    from app.mini_session import MiniSessionStore
+
+    rows = MiniSessionStore(st.db).list(chat.session_id, chat.id)
+    return {"mini_sessions": [m.to_dict() for m in rows]}
 
 
 # ------------------------------------------------------------- mini sessions

@@ -154,7 +154,7 @@ def test_mini_tables_are_versioned(db):
         version = conn.execute("SELECT version FROM schema_version").fetchone()["version"]
     assert {"id", "session_id", "report_id", "goal", "status", "result", "error", "meta"} <= mini_cols
     assert {"mini_id", "kind", "text", "meta"} <= step_cols
-    assert version == 10
+    assert version == 11
 
 
 # ------------------------------------------------- the model's own decision

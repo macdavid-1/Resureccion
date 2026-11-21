@@ -805,8 +805,19 @@
     stopChatPolling();
     state.chat = null;
     const body = $("#reports-body");
+    // Conversations are reachable without a report: they are grounded in the
+    // run, and a run can be talked to before (or without) reading anything.
+    const chatBar = `<div class="spread" style="margin-bottom:12px">
+      <span class="muted" style="font-size:0.74rem">Reports</span>
+      <button class="btn small primary" id="reports-chats">💬 Analyst chats</button>
+    </div>`;
+    const wireChatBar = () => {
+      const btn = $("#reports-chats");
+      if (btn) btn.addEventListener("click", () => openChatScreen({}));
+    };
     if (!state.sessions.length) {
-      body.innerHTML = `<div class="panel"><div class="empty"><div class="mark">▤</div><p>No sessions yet.</p></div></div>`;
+      body.innerHTML = chatBar + `<div class="panel"><div class="empty"><div class="mark">▤</div><p>No sessions yet.</p></div></div>`;
+      wireChatBar();
       return;
     }
     body.innerHTML = `<div class="panel"><div class="empty"><div class="spinner"></div></div></div>`;
@@ -816,13 +827,14 @@
     }));
     const withReports = perSession.filter(({ reports }) => reports.length);
     if (!withReports.length) {
-      body.innerHTML = `<div class="panel"><div class="empty"><div class="mark">▤</div><p>Reports appear as sessions complete.</p></div></div>`;
+      body.innerHTML = chatBar + `<div class="panel"><div class="empty"><div class="mark">▤</div><p>Reports appear as sessions complete.</p></div></div>`;
+      wireChatBar();
       return;
     }
     // One block per session: its reports plus the PDF export controls —
     // every report of the session in ONE combined PDF (default), or one
     // PDF per report when the owner ticks "separate".
-    body.innerHTML = withReports.map(({ s, reports }) => `
+    body.innerHTML = chatBar + withReports.map(({ s, reports }) => `
       <div class="panel">
         <div class="spread" style="margin-bottom:8px">
           <strong>${esc(s.name)}</strong>
@@ -844,6 +856,7 @@
       row.addEventListener("click", () => openReport(row.dataset.sid, row.dataset.rid, row.querySelector(".rep-title").textContent.trim())));
     body.querySelectorAll(".rep-pdf-all").forEach((btn) =>
       btn.addEventListener("click", () => exportAllPdf(btn.dataset.sid, btn)));
+    wireChatBar();
   }
 
   // Only in-app paths, http(s) links and anchors become hrefs: a report is
@@ -927,7 +940,10 @@
   }
 
   async function openReport(sid, rid, title) {
-    state.reportOpen = { sid, rid };
+    state.reportOpen = { sid, rid, title };
+    // The conversation is a screen of its own: leaving it stops its polling.
+    stopChatPolling();
+    state.chat = null;
     const body = $("#reports-body");
     body.innerHTML = `<div class="panel"><div class="empty"><div class="spinner"></div></div></div>`;
     try {
@@ -956,6 +972,7 @@
         <div class="spread mt14" style="margin-bottom:10px">
           <button class="btn small ghost" id="rep-back">‹ All reports</button>
           <span class="row">
+            <button class="btn small primary" id="rep-chat-open">💬 Ask the analyst</button>
             <span id="rep-followup"></span>
             <a class="btn small ghost" href="/api/sessions/${esc(sid)}/reports/${esc(rid)}/model" target="_blank" rel="noopener">Model</a>
             <button class="btn small primary" id="rep-pdf">Export PDF</button>
@@ -965,29 +982,13 @@
         <div class="panel"><div class="panel-h"><h2 style="text-transform:none;letter-spacing:0">${esc(report.title || title)}</h2>
           <span class="chip ${esc(report.kind)}">${esc(report.kind)}</span></div>
         ${authored}${banner}
-        <div class="section report-body" id="rep-body">${sections}</div></div>
-        <div class="panel chat-panel" id="rep-chat">
-          <div class="panel-h"><h2 style="text-transform:none;letter-spacing:0">Ask the analyst</h2>
-            <span class="muted" style="font-size:0.72rem">answered from this run's whole record</span></div>
-          <div class="mini-monitor" id="mini-monitor" hidden>
-            <div class="mini-monitor-head" id="mm-head"></div>
-            <div class="mini-monitor-body">
-              <div class="mm-goal" id="mm-goal"></div>
-              <img id="mm-img" class="mini-live hidden" alt="Live browser view of the mini session">
-              <div class="mini-steps" id="mm-steps"></div>
-            </div>
-          </div>
-          <div class="chat-log" id="chat-log"><div class="chat-empty">Ask anything about this research — the books, the numbers, the buyers, what to do next. It remembers the conversation.</div></div>
-          <div class="chat-mini" id="chat-mini"></div>
-          <form class="chat-form" id="chat-form">
-            <textarea id="chat-input" rows="2" maxlength="8000" placeholder="e.g. who exactly buys this, and what would make them choose a new book?"></textarea>
-            <button class="btn small primary" id="chat-send" type="submit">Send</button>
-          </form>
-        </div>`;
+        <div class="section report-body" id="rep-body">${sections}</div></div>`;
       $("#rep-back").addEventListener("click", renderReportsView);
       $("#rep-pdf").addEventListener("click", () => exportPdf(sid, rid));
+      $("#rep-chat-open").addEventListener(
+        "click", () => openChatScreen({ sid, rid, title: report.title || title })
+      );
       loadFollowupButton(sid);
-      loadReportChat(sid, rid);
       // Collapsible h2 sections for phone usability on long reports.
       $("#rep-body").querySelectorAll("h2").forEach((h) => {
         const wrap = document.createElement("div");
@@ -1016,20 +1017,185 @@
 
   function splitReportSections(md) { return mdToHtml(md); }
 
-  // ---------- talking to the analyst about a delivered report ---------------
-  // The conversation is durable and per-report: the analyst sees the whole
-  // research record plus the whole thread on every turn, so follow-ups keep
-  // their meaning. The owner's messages sit on the right, the analyst's on the
-  // left, like any chat.
-  async function loadReportChat(sid, rid) {
+  // The conversation gets the whole screen: a long report and a live analyst
+  // thread do not fit in one scroll, and the thread is where the owner keeps
+  // working after the report has been read.
+  //
+  // Chats are their own thing now: a run can hold many conversations, each with
+  // its own durable thread, and the screen lists them so the owner can go back
+  // into one and carry on. "New chat" asks which research run to connect to.
+  function openChatScreen(opts = {}) {
+    const body = $("#reports-body");
+    if (opts.sid && opts.rid) state.reportOpen = { sid: opts.sid, rid: opts.rid, title: opts.title || "" };
+    const fromReport = Boolean(state.reportOpen && state.reportOpen.rid);
+    body.innerHTML = `
+      <div class="spread mt14" style="margin-bottom:10px">
+        <button class="btn small ghost" id="chat-back">${fromReport ? "‹ Report" : "‹ Reports"}</button>
+        <span class="row" style="gap:8px">
+          <button class="btn small ghost" id="chat-history">Chats</button>
+          <button class="btn small primary" id="chat-new">+ New chat</button>
+        </span>
+      </div>
+      <div class="chat-list" id="chat-list" hidden></div>
+      <div class="panel chat-picker" id="chat-picker" hidden></div>
+      <div class="panel chat-panel chat-screen" id="rep-chat">
+        <div class="panel-h"><h2 style="text-transform:none;letter-spacing:0" id="chat-title">Ask the analyst</h2>
+          <span class="muted" style="font-size:0.72rem" id="chat-sub">answered from this run's whole record</span></div>
+        <div class="mini-monitor" id="mini-monitor" hidden>
+          <div class="mini-monitor-head" id="mm-head"></div>
+          <div class="mini-monitor-body">
+            <div class="mm-goal" id="mm-goal"></div>
+            <img id="mm-img" class="mini-live hidden" alt="Live browser view of the mini session">
+            <div class="mini-steps" id="mm-steps"></div>
+          </div>
+        </div>
+        <div class="chat-log" id="chat-log"><div class="chat-empty">Ask anything about this research — the books, the numbers, the buyers, what to do next. It remembers the conversation.</div></div>
+        <div class="chat-mini" id="chat-mini"></div>
+        <form class="chat-form" id="chat-form">
+          <textarea id="chat-input" rows="2" maxlength="8000" placeholder="e.g. who exactly buys this, and what would make them choose a new book?"></textarea>
+          <button class="btn small primary" id="chat-send" type="submit">Send</button>
+        </form>
+      </div>`;
+    $("#chat-back").addEventListener("click", () => {
+      stopChatPolling();
+      state.chat = null;
+      const back = state.reportOpen;
+      if (back && back.rid) openReport(back.sid, back.rid, back.title);
+      else renderReportsView();
+    });
+    $("#chat-history").addEventListener("click", () => toggleChatHistory());
+    $("#chat-new").addEventListener("click", () => openChatPicker());
+    if (opts.chatId) {
+      loadChat(opts.chatId, { sid: opts.sid });
+    } else if (opts.sid && opts.rid) {
+      // The report's conversation IS its chat: the chat id is the report id.
+      loadChat(opts.rid, { sid: opts.sid, reportTitle: opts.title });
+    } else {
+      // Opened on its own: the previous conversations are the way in, and
+      // "+ New chat" asks which run to connect to.
+      $("#chat-list").hidden = false;
+      $("#chat-log").innerHTML = `<div class="chat-empty">Open a previous chat, or start a new one on any research run.</div>`;
+      // Nothing to type into until a conversation is open.
+      $("#chat-form").classList.add("hidden");
+      $("#chat-title").textContent = "Analyst chats";
+    }
+    renderChatHistory();
+  }
+
+  // ---------- the owner's conversations, across every run ---------------
+  function chatLabel(c) {
+    const t = (c.title || "").trim();
+    if (t) return t.length > 64 ? `${t.slice(0, 64)}…` : t;
+    return c.report_title || c.session_name || "New conversation";
+  }
+
+  async function renderChatHistory() {
+    const host = $("#chat-list");
+    if (!host) return;
+    try {
+      const data = await api("/api/chats");
+      const rows = Array.isArray(data.chats) ? data.chats : [];
+      if (!rows.length) {
+        host.innerHTML = `<div class="chat-list-empty">No conversations yet — start one with <strong>+ New chat</strong>.</div>`;
+        return;
+      }
+      host.innerHTML = `<div class="chat-list-h">Previous chats</div>` + rows.map((c) => `
+        <div class="chat-list-row${state.chat && state.chat.chatId === c.id ? " active" : ""}" data-id="${esc(c.id)}" data-sid="${esc(c.session_id)}">
+          <div class="chat-list-main">
+            <div class="chat-list-title">${esc(chatLabel(c))}</div>
+            <div class="chat-list-sub">${esc(c.session_name || "run")} · ${c.message_count || 0} message${(c.message_count || 0) === 1 ? "" : "s"}${c.last_at ? ` · ${esc(fmtClock(c.last_at))}` : ""}</div>
+          </div>
+          <span class="muted">›</span>
+        </div>`).join("");
+      host.querySelectorAll(".chat-list-row").forEach((row) => row.addEventListener("click", () => {
+        host.hidden = true;
+        loadChat(row.dataset.id, { sid: row.dataset.sid });
+      }));
+    } catch (e) {
+      host.innerHTML = `<div class="chat-list-empty error-text">${esc(e.message)}</div>`;
+    }
+  }
+
+  function toggleChatHistory() {
+    const host = $("#chat-list");
+    const picker = $("#chat-picker");
+    if (!host) return;
+    host.hidden = !host.hidden;
+    if (!host.hidden) {
+      if (picker) picker.hidden = true;
+      renderChatHistory();
+    }
+  }
+
+  // "New chat" → which research run should this conversation connect to?
+  async function openChatPicker() {
+    const picker = $("#chat-picker");
+    const history = $("#chat-list");
+    if (!picker) return;
+    if (history) history.hidden = true;
+    picker.hidden = false;
+    picker.innerHTML = `<div class="empty"><div class="spinner"></div></div>`;
+    let sessions = state.sessions || [];
+    if (!sessions.length) {
+      try {
+        const data = await api("/api/sessions");
+        state.sessions = data.sessions || [];
+        sessions = state.sessions;
+      } catch (e) {
+        picker.innerHTML = `<div class="empty error-text">${esc(e.message)}</div>`;
+        return;
+      }
+    }
+    picker.innerHTML = `
+      <div class="panel-h"><h2 style="text-transform:none;letter-spacing:0">New chat</h2>
+        <span class="muted" style="font-size:0.72rem">choose the research run it connects to</span></div>
+      <div class="chat-pick-hint">The analyst answers from that run's whole record.</div>
+      ${sessions.length ? sessions.map((s) => `
+        <div class="chat-list-row" data-sid="${esc(s.id)}">
+          <div class="chat-list-main">
+            <div class="chat-list-title">${esc(s.name || "Untitled run")}</div>
+            <div class="chat-list-sub">${esc(s.status || "")} · ${esc((s.marketplaces || []).join(", ") || "auto")} · ${esc(fmtClock(s.created_at))}</div>
+          </div>
+          <span class="muted">›</span>
+        </div>`).join("") : `<div class="chat-list-empty">No research runs yet — start one from the Research tab.</div>`}
+      <div class="row" style="justify-content:flex-end;margin-top:10px">
+        <button class="btn small ghost" id="chat-pick-cancel">Cancel</button>
+      </div>`;
+    $("#chat-pick-cancel").addEventListener("click", () => { picker.hidden = true; });
+    picker.querySelectorAll(".chat-list-row").forEach((row) => row.addEventListener("click", async () => {
+      try {
+        const data = await api("/api/chats", {
+          method: "POST",
+          body: JSON.stringify({ session_id: row.dataset.sid }),
+        });
+        picker.hidden = true;
+        state.reportOpen = null;
+        loadChat(data.chat.id, { sid: data.chat.session_id });
+        renderChatHistory();
+      } catch (e) {
+        picker.insertAdjacentHTML("afterbegin", `<div class="chat-list-empty error-text">${esc(e.message)}</div>`);
+      }
+    }));
+  }
+
+  // ---------- talking to the analyst ---------------------------------------
+  // A conversation is durable and belongs to one research run: the analyst
+  // sees that run's whole record plus this thread's whole conversation on
+  // every turn, so follow-ups keep their meaning and reopening a chat picks up
+  // exactly where it stopped. Owner messages sit on the right, the analyst's
+  // on the left, like any chat.
+  async function loadChat(chatId, opts = {}) {
     const log = $("#chat-log");
     const form = $("#chat-form");
-    if (!log || !form) return;
+    if (!log || !form || !chatId) return;
+    form.classList.remove("hidden");
     stopChatPolling();
     state.chat = {
-      sid, rid, messages: [], minis: [],
+      chatId, sid: opts.sid || "", rid: "", title: opts.reportTitle || "",
+      messages: [], minis: [],
       watchId: null, detail: null, stepsKey: "",
       thoughts: new Map(), openThoughts: new Set(), hiddenWatches: new Set(),
+      lastDone: new Set(),
       liveTimer: null, liveOn: false,
     };
     await refreshChat();
@@ -1047,11 +1213,23 @@
       send.disabled = true;
       send.textContent = miniRunning() ? "Sending…" : "Thinking…";
       try {
-        const data = await api(`/api/sessions/${sid}/reports/${rid}/chat`, {
+        const data = await api(`/api/chats/${chat.chatId}`, {
           method: "POST",
           body: JSON.stringify({ message: text }),
         });
         if (Array.isArray(data.messages)) chat.messages = data.messages;
+        // The first question names an untitled conversation; the header and
+        // the history list both follow that name.
+        if (data.chat) {
+          chat.title = data.chat.title || chat.title;
+          chat.sid = data.chat.session_id || chat.sid;
+          chat.sessionName = data.chat.session_name || chat.sessionName;
+          chat.rid = data.chat.report_id || chat.rid;
+          const titleEl = $("#chat-title");
+          if (titleEl) titleEl.textContent = chat.title || "Ask the analyst";
+          const subEl = $("#chat-sub");
+          if (subEl && chat.sessionName) subEl.textContent = `run: ${chat.sessionName}`;
+        }
         // The analyst decided to go and look (or the message went to the
         // running session): open its monitor straight away.
         if (data.mini_session) chat.watchId = data.mini_session.id;
@@ -1090,13 +1268,20 @@
     const chat = state.chat;
     if (!chat) return;
     try {
-      const [data, minis] = await Promise.all([
-        api(`/api/sessions/${chat.sid}/reports/${chat.rid}/chat`),
-        api(`/api/sessions/${chat.sid}/reports/${chat.rid}/mini-sessions`).catch(() => ({ mini_sessions: [] })),
-      ]);
+      const q = chat.sid ? `?session_id=${encodeURIComponent(chat.sid)}` : "";
+      const data = await api(`/api/chats/${chat.chatId}${q}`);
       if (!state.chat || state.chat !== chat) return;
-      chat.messages = Array.isArray(data.messages) ? data.messages : [];
-      chat.minis = Array.isArray(minis.mini_sessions) ? minis.mini_sessions : [];
+      const info = data.chat || {};
+      chat.sid = info.session_id || chat.sid;
+      chat.rid = info.report_id || "";
+      chat.title = info.title || chat.title;
+      chat.sessionName = info.session_name || "";
+      chat.messages = Array.isArray(info.messages) ? info.messages : [];
+      chat.minis = Array.isArray(info.mini_sessions) ? info.mini_sessions : [];
+      const titleEl = $("#chat-title");
+      if (titleEl) titleEl.textContent = chat.title || "Ask the analyst";
+      const subEl = $("#chat-sub");
+      if (subEl) subEl.textContent = chat.sessionName ? `run: ${chat.sessionName}` : "answered from this run's whole record";
       for (const m of chat.minis) {
         if (m.status === "completed" || m.status === "failed" || m.status === "cancelled" || m.status === "interrupted") {
           chat.lastDone.add(m.id);
@@ -1114,7 +1299,7 @@
   async function refreshMinis() {
     const chat = state.chat;
     if (!chat) return;
-    const data = await api(`/api/sessions/${chat.sid}/reports/${chat.rid}/mini-sessions`);
+    const data = await api(`/api/chats/${chat.chatId}/mini-sessions`);
     if (!state.chat || state.chat !== chat) return;
     const before = new Map(chat.minis.map((m) => [m.id, m.status]));
     chat.minis = Array.isArray(data.mini_sessions) ? data.mini_sessions : [];
