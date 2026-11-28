@@ -212,6 +212,14 @@ class ActionExecutor:
         # scroll). Kept across actions so a click lands on the page the model
         # just navigated, not on a fresh blank one.
         self._working: dict[str, Any] = {}
+        # How many times the MODEL gets to clear a verification challenge
+        # before the run pauses for the owner. A simple "I'm not a robot"
+        # checkbox clears on the first try; a hard visual challenge is
+        # delegated to the fast solver once. Pausing only after repeated
+        # walls is what keeps a checkbox from killing a run — while a wall
+        # the model genuinely cannot pass still reaches the owner.
+        self.CAPTCHA_MODEL_ATTEMPTS = 3
+        self._captcha_wall_streak: dict[str, int] = {}
 
     # ------------------------------------------------------------------ setup
     def set_marketplaces(self, marketplaces: list[Marketplace]) -> None:
@@ -290,6 +298,35 @@ class ActionExecutor:
                 "optional, so continue with the evidence that IS visible "
                 "(you decide what, if anything, to skip)"
             )
+        if check.status == "captcha_required":
+            # Hand the challenge to the MODEL first (it can click a plain
+            # checkbox itself, or delegate a hard visual challenge to the
+            # fast solver). Only a wall that survives its attempts pauses the
+            # run — the owner is not summoned for a checkbox.
+            key = session_id or ""
+            streak = self._captcha_wall_streak.get(key, 0) + 1
+            self._captcha_wall_streak[key] = streak
+            if streak <= self.CAPTCHA_MODEL_ATTEMPTS:
+                if session_id is not None:
+                    try:
+                        self.events.append(
+                            session_id, level="warn", actor="system",
+                            action="captcha_wall_handed_to_model",
+                            detail={"marketplace": wall_code, "attempt": streak,
+                                    "url": scrub_url(check.url)},
+                        )
+                    except Exception:
+                        pass
+                raise ActionError(
+                    f"verification challenge ({check.status}){where} on this "
+                    "page — handle it yourself: if it is a simple \"I'm not a "
+                    "robot\" checkbox, click it immediately and continue; if "
+                    "it is a hard visual challenge (image grid, distorted "
+                    "text, slider), reply with one action "
+                    "{\"action\": \"escalate_visual_challenge\", \"args\": "
+                    "{\"note\": \"...\"}} and the fast solver will solve it, "
+                    "then control returns to you. Do not guess-click."
+                )
         domain = mkt_obj.domain if mkt_obj is not None else "the marketplace"
         raise AuthPauseRequired(
             f"Amazon {check.status}{where} — open Settings → Amazon "
@@ -318,6 +355,9 @@ class ActionExecutor:
                 action=action, ok=False, marketplace="", url="",
                 evidence_ids=[], summary="action failed", error=str(exc),
             )
+        if result.ok:
+            # A page loaded without a wall: the challenge streak is over.
+            self._captcha_wall_streak.pop(session_id, None)
         self.events.append(
             session_id,
             level="info" if result.ok else "warn",
@@ -1048,6 +1088,39 @@ class ActionExecutor:
         return await self._model_verb(
             session_id, "press", lambda page: model_browser.press(page, key)
         )
+
+    # Two pointer primitives used by the hard-visual-challenge solver: the
+    # specialist returns VIEWPORT coordinates (normalized 0..1), and it must
+    # be able to act on them without a CSS selector it never saw.
+    async def _do_click_point(
+        self, session_id: str, args: dict[str, Any]
+    ) -> ActionResult:
+        """Click exact viewport coordinates (x, y in CSS pixels)."""
+        try:
+            x = float(args.get("x"))
+            y = float(args.get("y"))
+        except (TypeError, ValueError):
+            raise ActionError("click_point requires numeric x and y") from None
+
+        async def op(page: Any) -> str:
+            await page.mouse.click(x, y)
+            return f"clicked viewport point ({round(x)}, {round(y)})"
+
+        return await self._model_verb(session_id, "click_point", op)
+
+    async def _do_type_here(
+        self, session_id: str, args: dict[str, Any]
+    ) -> ActionResult:
+        """Type into whatever field currently has focus (text challenges)."""
+        text = str(args.get("text") or "")
+        if not text:
+            raise ActionError("type_here requires text")
+
+        async def op(page: Any) -> str:
+            await page.keyboard.type(text, delay=15)
+            return "typed into the focused field"
+
+        return await self._model_verb(session_id, "type_here", op)
 
     async def _do_scroll(self, session_id: str, args: dict[str, Any]) -> ActionResult:
         direction = str(args.get("direction") or "down")

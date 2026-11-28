@@ -691,6 +691,148 @@ class ResearchRunner:
                 detail={"phase": phase, "entries": stored},
             )
         return stored
+    async def _escalate_visual_challenge(
+        self, session_id: str, phase: str, args: dict[str, Any]
+    ) -> None:
+        """Hand a HARD visual challenge to the fast specialist, then hand back.
+
+        A simple "I'm not a robot" checkbox never reaches here: the research
+        model is instructed to click that itself. This path is for image
+        grids, distorted text and sliders — the cases where repeated guessing
+        wastes iterations and looks robotic. The specialist gets ONE call at
+        low reasoning effort with the live screenshot; its normalized click
+        plan is executed against the real page; and because every iteration
+        starts with the primary model, control returns to MiMo immediately.
+        """
+        note = str(args.get("note") or args.get("context") or "")
+        solver = getattr(self.model, "solve_visual_challenge", None)
+        if solver is None:
+            self.events.append(
+                session_id, level="warn", actor="agent",
+                action="visual_challenge_unavailable",
+                detail={"phase": phase, "note": note[:200]},
+            )
+            return
+        shot = self._latest_screenshot()
+        if not shot:
+            self.events.append(
+                session_id, level="warn", actor="agent",
+                action="visual_challenge_no_screenshot",
+                detail={"phase": phase},
+            )
+            return
+        page = getattr(self.executor, "_working", {}).get(session_id)
+        url = str(getattr(page, "url", "") or "") if page is not None else ""
+        solver_model = getattr(self.config, "captcha_escalation_model", "") or "solver"
+        timeout = float(getattr(self.config, "captcha_escalation_timeout_seconds", 75))
+        try:
+            plan = await asyncio.wait_for(
+                solver(session_id, shot, note=note, url=url), timeout=timeout
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            self.events.append(
+                session_id, level="warn", actor="agent",
+                action="visual_challenge_timeout",
+                detail={"phase": phase, "solver": solver_model, "seconds": timeout},
+            )
+            self.trace.record(
+                session_id, KIND_BROWSER,
+                browser_text(f"visual challenge timed out on {solver_model}", ""),
+            )
+            return
+        except Exception as exc:
+            self.errors.record(
+                session_id, scope="visual_challenge", severity="warning",
+                message=f"{type(exc).__name__}: {exc}"[:300], recoverable=True,
+            )
+            self.events.append(
+                session_id, level="warn", actor="agent",
+                action="visual_challenge_failed",
+                detail={"phase": phase, "error": f"{type(exc).__name__}: {exc}"[:300]},
+            )
+            return
+        if not isinstance(plan, dict):
+            plan = {}
+        width = int(getattr(self.config, "browser_viewport_w", 1920))
+        height = int(getattr(self.config, "browser_viewport_h", 1080))
+        executed = 0
+        for click in (plan.get("clicks") or [])[:8]:
+            if not isinstance(click, dict):
+                continue
+            try:
+                nx = max(0.0, min(1.0, float(click.get("x", 0))))
+                ny = max(0.0, min(1.0, float(click.get("y", 0))))
+            except (TypeError, ValueError):
+                continue
+            try:
+                await self.executor.execute(
+                    session_id=session_id,
+                    action="click_point",
+                    args={"x": round(nx * width), "y": round(ny * height)},
+                )
+                executed += 1
+            except Exception as exc:
+                self.errors.record(
+                    session_id, scope="visual_challenge_click", severity="warning",
+                    message=str(exc)[:300], recoverable=True,
+                )
+            await asyncio.sleep(0.35)
+        text = plan.get("text")
+        if isinstance(text, str) and text.strip():
+            try:
+                await self.executor.execute(
+                    session_id=session_id, action="type_here",
+                    args={"text": text.strip()[:120]},
+                )
+            except Exception as exc:
+                self.errors.record(
+                    session_id, scope="visual_challenge_type", severity="warning",
+                    message=str(exc)[:300], recoverable=True,
+                )
+        press = plan.get("press")
+        if isinstance(press, str) and press.strip():
+            try:
+                await self.executor.execute(
+                    session_id=session_id, action="press",
+                    args={"key": press.strip()[:40]},
+                )
+            except Exception:
+                pass
+        primary = str(getattr(self.model, "_model", "") or self.config.model_name)
+        # Closed-loop feedback for the next prompt: a delegated challenge must
+        # be as visible to the model as any action it ran itself.
+        bucket = self._recent_action_results.setdefault(session_id, [])
+        bucket.append({
+            "action": "escalate_visual_challenge",
+            "ok": bool(plan.get("solved")),
+            "summary": (
+                f"{solver_model} planned {executed} click(s); control is back "
+                f"with {primary}"
+            ),
+            "error": None if plan.get("solved") else "solver did not confirm the challenge",
+        })
+        del bucket[:-8]
+        self.events.append(
+            session_id, level="info", actor="agent",
+            action="visual_challenge_escalated",
+            detail={
+                "phase": phase,
+                "solver": solver_model,
+                "effort": getattr(self.config, "captcha_escalation_reasoning_effort", "low"),
+                "solved": bool(plan.get("solved")),
+                "clicks": executed,
+                "returned_to": primary,
+            },
+        )
+        self.trace.record(
+            session_id, KIND_BROWSER,
+            browser_text(
+                f"hard visual challenge solved by {solver_model}"
+                f" ({executed} click{'s' if executed != 1 else ''}) and handed back to {primary}",
+                "",
+            ),
+            detail={"source": "challenge_escalation"},
+        )
 
     def _record_model_usage(self, session_id: str, reply: Any) -> None:
         """Add ONE call's usage to this session's durable totals.
@@ -1493,6 +1635,16 @@ class ResearchRunner:
                         )
                         return {"_paused": True}
                     action_name = str(a.get("action") or "").strip()
+                    # Hard visual challenge: delegated to the fast low-effort
+                    # specialist, solved, and handed straight back — the next
+                    # iteration is the default model's again. This is the one
+                    # action allowed in every phase (a challenge blocks every
+                    # phase equally).
+                    if action_name in ("escalate_visual_challenge", "solve_captcha"):
+                        await self._escalate_visual_challenge(
+                            session_id, phase, dict(a.get("args") or {})
+                        )
+                        continue
                     if action_name not in spec.allowed_actions:
                         self.events.append(
                             session_id, level="warn", actor="agent",

@@ -537,10 +537,12 @@ class BrowserManager:
     def __init__(
         self,
         config: Config,
-        kdspy: KDSpyManager,
+        kdspy: KDSpyManager | None,
         evidence: BrowserEvidenceStore,
         relay: Any = None,
         book_scout: Any = None,
+        *,
+        profile: str = "kdspy",
     ) -> None:
         self.config = config
         self.kdspy = kdspy
@@ -549,7 +551,12 @@ class BrowserManager:
         self.book_scout = book_scout
         self.evidence = evidence
         self.relay = relay
-        self.profile_dir = config.browser_profiles_dir / "kdspy"
+        # Each manager owns ONE persistent profile directory. The research
+        # browser uses "kdspy"; User 1's isolated browser uses "user1" —
+        # different directories mean different cookies, logins and licenses,
+        # which is exactly the isolation the owner asked for.
+        self.profile_name = profile or "kdspy"
+        self.profile_dir = config.browser_profiles_dir / self.profile_name
         self._playwright: Any = None
         self._context: Any = None
         # Camoufox engine handle (the AsyncCamoufox context manager) — it owns
@@ -758,6 +765,7 @@ class BrowserManager:
             relay_addr=relay_addr,
             addons=self._addon_args(),
             egress_mode=self._egress_mode,
+            profile_dir=self.profile_dir,
         )
         self._camoufox = camoufox_engine.AsyncCamoufox(**kwargs)
         self._context = await self._camoufox.__aenter__()
@@ -770,7 +778,7 @@ class BrowserManager:
 
     def _addon_args(self) -> list[str]:
         """Every installed Firefox add-on to load at launch (KDSpy, Book Scout…)."""
-        args = list(self.kdspy.firefox_addon_args())
+        args = list(self.kdspy.firefox_addon_args()) if self.kdspy is not None else []
         if self.book_scout is not None:
             for path in self.book_scout.firefox_addon_args():
                 if path not in args:

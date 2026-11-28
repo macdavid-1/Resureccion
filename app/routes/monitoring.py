@@ -31,7 +31,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
 from app.live_view import LiveViewStore
-from app.routes.deps import require_owner_sync
+from app.routes.deps import require_user_sync
 from app.timing import TimingTracker
 from app.trace import ActivityTrace
 
@@ -47,7 +47,7 @@ def _auth(request: Request) -> None:
     from app.security import AuthError
 
     try:
-        require_owner_sync(request)
+        require_user_sync(request)
     except AuthError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
 

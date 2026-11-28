@@ -78,6 +78,15 @@ class Config:
         self.auth_secret = os.environ.get("AUTH_SECRET", "").strip()
         self.auth_session_ttl_hours = _int_env("SESSION_TTL_HOURS", 24 * 7)
         self.auth_cookie_name = "resurreccion_session"
+        # --- second user ("User 1") ------------------------------------------
+        # The app is a two-user instrument: row 1 is the owner, row 2 is
+        # "User 1". User 1 has NO password until their first sign-in with this
+        # exact username — that typed password becomes their account password
+        # (see app.security.AuthService.login). The owner never sets it.
+        self.second_user_enabled = _flag("SECOND_USER_ENABLED", True)
+        self.second_user_username = (
+            os.environ.get("SECOND_USER_USERNAME", "User 1").strip() or "User 1"
+        )
         # Set the auth cookie's Secure flag when the app is served over HTTPS
         # (custom domain behind a TLS reverse proxy). Browsers will then only
         # send the cookie over https://, so it cannot be sniffed in transit.
@@ -217,6 +226,31 @@ class Config:
         # can spend the whole allowance thinking and leave nothing for the
         # answer, hence a generous default. Providers clamp above a model's own
         # ceiling rather than erroring.
+        # --- hard visual challenge escalation --------------------------------
+        # A simple "I'm not a robot" checkbox is clicked by the research model
+        # itself. A HARD visual challenge (image grid, distorted text, slider)
+        # is handed to a fast, low-reasoning vision specialist that solves it
+        # in one short call; the very next iteration is the default model's
+        # again (MiMo), because every iteration calls the primary model.
+        self.captcha_escalation_enabled = _flag("CAPTCHA_ESCALATION_ENABLED", True)
+        self.captcha_escalation_model = os.environ.get(
+            "CAPTCHA_ESCALATION_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+        ).strip()
+        solver_effort = (
+            os.environ.get("CAPTCHA_ESCALATION_REASONING_EFFORT", "low").strip().lower()
+        )
+        if solver_effort not in _REASONING_EFFORTS:
+            raise RuntimeError(
+                "CAPTCHA_ESCALATION_REASONING_EFFORT must be one of "
+                f"{', '.join(_REASONING_EFFORTS)}, got {solver_effort!r}"
+            )
+        self.captcha_escalation_reasoning_effort = solver_effort
+        self.captcha_escalation_max_tokens = max(
+            128, _int_env("CAPTCHA_ESCALATION_MAX_TOKENS", 700)
+        )
+        self.captcha_escalation_timeout_seconds = max(
+            10, _int_env("CAPTCHA_ESCALATION_TIMEOUT_SECONDS", 75)
+        )
         self.model_max_tokens = _int_env("MODEL_MAX_TOKENS", 16384)
         self.model_temperature = float(os.environ.get("MODEL_TEMPERATURE", "0.4").strip() or "0.4")
         self.model_timeout_seconds = _int_env("MODEL_TIMEOUT_SECONDS", 180)
@@ -315,6 +349,12 @@ class Config:
         # reached later would keep their IP-implied currency.
         self.amazon_delivery_market = (
             os.environ.get("AMAZON_DELIVERY_MARKET", "us").strip().lower() or "us"
+        )
+        # User 1's OWN persistent browser profile (KDSpy Pro sign-in). It is
+        # a separate profile directory on purpose: the owner's session, its
+        # cookies and its KDSpy license are never shared with User 1's.
+        self.user1_browser_profile = (
+            os.environ.get("USER1_BROWSER_PROFILE", "user1").strip() or "user1"
         )
         self.browser_idle_shutdown_seconds = _int_env("BROWSER_IDLE_SHUTDOWN_SECONDS", 300)
         # Keepalive cadence while the model is thinking. A research iteration
@@ -449,6 +489,9 @@ class Config:
         self.backup_keep = max(1, _int_env("BACKUP_KEEP", 14))
 
         # --- serving -----------------------------------------------------------
+        # AI crawlers get a hard error instead of the app. Human browsers
+        # never send these user agents, so interaction is untouched.
+        self.block_ai_crawlers = _flag("BLOCK_AI_CRAWLERS", True)
         self.host = os.environ.get("HOST", "0.0.0.0")
         self.port = _int_env("PORT", 7860)
         self.log_level = os.environ.get("LOG_LEVEL", "info").lower()
@@ -463,6 +506,7 @@ class Config:
             self.browser_profiles_dir,
             self.browser_downloads_dir,
             self.browser_profiles_dir / "kdspy",  # shared research profile
+            self.browser_profiles_dir / self.user1_browser_profile,  # User 1, isolated
             self.exports_dir,
             self.reports_dir,
             self.backups_dir,

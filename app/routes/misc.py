@@ -12,7 +12,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.exports import ExportError
 from app.reports import ReportError
-from app.routes.deps import require_owner_sync
+from app.routes.deps import require_user_sync
 from app.security import AuthError
 from app.uploads import UploadError
 
@@ -46,8 +46,10 @@ class ChatRequest(BaseModel):
 
 
 def _auth(request: Request) -> None:
+    """Any signed-in account. The tenant-scope middleware in main.py makes
+    another account's session id read as 404 here."""
     try:
-        require_owner_sync(request)
+        require_user_sync(request)
     except AuthError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
 

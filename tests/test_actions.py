@@ -449,9 +449,20 @@ async def test_record_observation_journals_event(wired):
 
 
 @pytest.mark.asyncio
-async def test_auth_pause_raised_on_captcha(wired):
+async def test_captcha_is_handed_to_the_model_before_any_pause(wired):
+    """A checkbox must not stop a run: the model is told to click it (or
+    delegate a hard visual challenge) up to CAPTCHA_MODEL_ATTEMPTS times;
+    only a wall that survives those attempts pauses for the owner."""
     executor, auth, *_ = wired
     auth.raise_pause = True
+    for _ in range(executor.CAPTCHA_MODEL_ATTEMPTS):
+        result = await executor.execute(
+            session_id="s1", action="search_marketplace",
+            args={"query": "x", "screenshot": False},
+        )
+        assert result.ok is False
+        assert "I'm not a robot" in (result.error or "")
+        assert "escalate_visual_challenge" in (result.error or "")
     with pytest.raises(AuthPauseRequired):
         await executor.execute(
             session_id="s1", action="search_marketplace",
@@ -469,6 +480,20 @@ async def test_auth_wall_names_marketplace_and_persists_state(wired):
     successful sign-in still left login_required everywhere else."""
     executor, auth, *_ = wired
     auth.raise_pause = True
+    result = await executor.execute(
+        session_id="s1", action="search_marketplace",
+        args={"query": "x", "screenshot": False},
+    )
+    assert result.ok is False
+    assert "captcha_required" in (result.error or "")
+    assert AMAZON_MARKETPLACES["us"].domain in (result.error or "")
+    # The wall is durable immediately, before the model's attempts run out.
+    assert auth.auth_store.writes, "the wall must land in the durable store"
+    for _ in range(executor.CAPTCHA_MODEL_ATTEMPTS - 1):
+        await executor.execute(
+            session_id="s1", action="search_marketplace",
+            args={"query": "x", "screenshot": False},
+        )
     with pytest.raises(AuthPauseRequired) as ei:
         await executor.execute(
             session_id="s1", action="search_marketplace",
@@ -478,7 +503,6 @@ async def test_auth_wall_names_marketplace_and_persists_state(wired):
     assert "captcha_required" in msg
     assert AMAZON_MARKETPLACES["us"].domain in msg  # where the wall is
     assert "Settings" in msg  # and what to do about it
-    assert auth.auth_store.writes, "the wall must land in the durable store"
     account, profile, status, detail = auth.auth_store.writes[-1]
     assert (account, profile, status) == ("amazon", "kdspy", "captcha_required")
     assert detail["via"] == "research_wall"
@@ -802,6 +826,9 @@ async def test_captcha_wall_still_pauses_for_owner(db, tmp_path):
 
     store = BrowserAuthStore(db)
     executor, *_ = _wall_executor(db, tmp_path, store, "captcha_required", "de")
+    # Give the model no attempts: this test is about the OWNER pause existing
+    # once a captcha survives the model's attempts.
+    executor.CAPTCHA_MODEL_ATTEMPTS = 0
 
     with pytest.raises(AuthPauseRequired) as ei:
         await executor.execute(

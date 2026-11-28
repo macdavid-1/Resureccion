@@ -322,6 +322,8 @@ class ModelClient:
         label: str = "Thinking",
         text_mode: bool = False,
         reasoning_effort: str | None = None,
+        model: str | None = None,
+        force_vision: bool = False,
     ) -> ModelReply:
         """One model call. Retries transient failures.
 
@@ -354,7 +356,12 @@ class ModelClient:
                 "Set it in the environment (DeepInfra key recommended)."
             )
         user_content: Any = user
-        if self.config.model_vision_enabled and (screenshot_png or reference_images):
+        # A hard visual challenge ALWAYS gets its screenshot: the fast solver
+        # exists precisely to look at the image, so MODEL_VISION_ENABLED must
+        # not silently blind it.
+        if (force_vision or self.config.model_vision_enabled) and (
+            screenshot_png or reference_images
+        ):
             parts: list[dict[str, Any]] = [{"type": "text", "text": user}]
             if screenshot_png:
                 parts.append({
@@ -374,7 +381,9 @@ class ModelClient:
                 })
             user_content = parts
         payload: dict[str, Any] = {
-            "model": self._model,
+            # The primary research model by default; the fast visual-challenge
+            # specialist when one call is delegated to it.
+            "model": model or self._model,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user_content},
@@ -523,7 +532,7 @@ class ModelClient:
                         actor="model",
                         action="model_call",
                         detail={
-                            "model": self._model,
+                            "model": payload.get("model") or self._model,
                             "attempt": attempt,
                             "elapsed_seconds": round(elapsed, 1),
                             "prompt_tokens": prompt_tokens,
@@ -541,7 +550,7 @@ class ModelClient:
                     raw=raw,
                     usage=self.usage,
                     call_usage=call_usage,
-                    model=self._model,
+                    model=str(payload.get("model") or self._model),
                     elapsed_seconds=elapsed,
                     thought_id=thought_id,
                 )
@@ -570,6 +579,73 @@ class ModelClient:
         self.usage.failed_calls += 1
         self._finish_thought(thought_id, status=STATUS_FAILED)
         raise last_error or ModelError("model call failed")
+
+    # --------------------------------------- hard visual challenge escalation
+    async def solve_visual_challenge(
+        self,
+        session_id: str,
+        screenshot_png: bytes,
+        *,
+        note: str = "",
+        url: str = "",
+    ) -> dict[str, Any]:
+        """One fast, low-reasoning call that solves a hard visual challenge.
+
+        This is delegated work, not a handover: the primary model (MiMo) stays
+        the session's model, and the NEXT iteration is its own again. The
+        reply is a compact JSON plan the runner executes against the real
+        page: normalized click points (0..1 of the viewport) and optional text
+        to type into the focused field. Coordinates are normalized so the
+        specialist never has to know the page's pixel size.
+        """
+        if not self.config.captcha_escalation_enabled:
+            raise ModelError("visual challenge escalation is disabled")
+        if not self.is_configured:
+            raise ModelConfigError(
+                "MODEL_API_KEY is not set — the visual challenge solver cannot run."
+            )
+        model = self.config.captcha_escalation_model
+        system = "\n".join([
+            "You are a fast visual solver for web challenges. You see one "
+            "screenshot of a live browser viewport. Decide what the page is "
+            "asking and return the exact pointer actions.",
+            "Return JSON only: {\"solved\": bool, \"kind\": \"checkbox|image_grid|"
+            "text|slider|interstitial|unknown\", \"clicks\": [{\"x\": 0..1, "
+            "\"y\": 0..1}], \"text\": \"...\", \"press\": \"Enter|null\", "
+            "\"confidence\": 0..1, \"why\": \"one short sentence\"}.",
+            "Rules: x/y are fractions of the image width/height (0,0 = top "
+            "left). A plain \"I'm not a robot\" checkbox is ONE click on the "
+            "checkbox itself. For an image grid, click every tile that "
+            "matches the instruction, then include a click on the verify/next "
+            "button. For distorted text, click the text field then set "
+            "\"text\" to the characters you read. Never invent credentials, "
+            "never sign in, never type personal data. If you cannot solve it, "
+            "return solved=false with the reason — do not guess.",
+        ])
+        user = json.dumps(
+            {
+                "url": url,
+                "research_model_note": note[:600],
+                "task": "Solve the visual challenge visible in the screenshot.",
+            },
+            ensure_ascii=False,
+        )
+        reply = await self.call(
+            session_id,
+            system=system,
+            user=user,
+            model=model,
+            # "very fast": lowest reasoning effort and a small completion
+            # budget; this is a pointer-planning call, not research.
+            reasoning_effort=self.config.captcha_escalation_reasoning_effort,
+            max_tokens=self.config.captcha_escalation_max_tokens,
+            temperature=0.0,
+            screenshot_png=screenshot_png,
+            force_vision=True,
+            label=f"Visual challenge · {model} · fast solve",
+            max_retries=2,
+        )
+        return reply.content
 
     # ------------------------------------------- streaming & thought rows
     def _begin_thought(self, session_id: str, label: str) -> int | None:

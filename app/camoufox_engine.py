@@ -413,6 +413,7 @@ def launch_kwargs(
     relay_addr: str | None = None,
     addons: list[str] | None = None,
     egress_mode: str | None = None,
+    profile_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Playwright Firefox launch options for the Camoufox engine.
 
@@ -427,7 +428,7 @@ def launch_kwargs(
 
     kwargs: dict[str, Any] = {
         "persistent_context": True,
-        "user_data_dir": str(config.browser_profiles_dir / "kdspy"),
+        "user_data_dir": str(profile_dir or (config.browser_profiles_dir / "kdspy")),
         "headless": config.browser_headless,
         "os": list(DEFAULT_OS_CHOICES),
         # The config layer sets Camoufox properties deliberately; suppress the

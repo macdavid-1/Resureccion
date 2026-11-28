@@ -61,7 +61,16 @@ def _book_scout(request: Request) -> BookScoutManager:
     return request.app.state.book_scout
 
 
-def _interactive(request: Request) -> InteractiveSessionManager:
+def _interactive(request: Request, scope: str = "owner") -> InteractiveSessionManager:
+    """The interactive manager for a scope.
+
+    `owner` drives the shared research browser (owner's own profile).
+    `user1` drives User 1's ISOLATED browser: a different persistent profile
+    directory, so the KDSpy Pro license signed in there is never the owner's
+    cookies, and vice versa.
+    """
+    if scope == "user1":
+        return request.app.state.user1_interactive
     return request.app.state.interactive
 
 
@@ -573,9 +582,9 @@ async def _maybe_restart_browser(request: Request) -> None:
 # ----------------------------------------------------------------- interactive
 @router.post("/interactive/start")
 async def interactive_start(request: Request, body: InteractiveStartRequest) -> dict:
-    """Open an owner-controlled browser tab (persistent research profile)."""
+    """Open an owner-controlled browser tab (owner profile, or User 1's)."""
     _auth(request)
-    mgr: InteractiveSessionManager = _interactive(request)
+    mgr: InteractiveSessionManager = _interactive(request, body.scope)
     purpose = body.purpose if body.purpose in ("amazon_signin", "kdspy_setup", "manual") else "manual"
     try:
         s = await mgr.start(purpose=purpose, marketplace=body.marketplace or "us", ttl_seconds=body.ttl_seconds)
@@ -587,11 +596,11 @@ async def interactive_start(request: Request, body: InteractiveStartRequest) -> 
 
 
 @router.get("/interactive/frame")
-async def interactive_frame(request: Request) -> dict:
+async def interactive_frame(request: Request, scope: str = "owner") -> dict:
     import base64
 
     _auth(request)
-    mgr: InteractiveSessionManager = _interactive(request)
+    mgr: InteractiveSessionManager = _interactive(request, scope)
     data = await mgr.frame()
     if data is None:
         raise HTTPException(status_code=404, detail="no interactive frame available")
@@ -601,7 +610,7 @@ async def interactive_frame(request: Request) -> dict:
 @router.post("/interactive/action")
 async def interactive_action(request: Request, body: InteractiveActionRequest) -> dict:
     _auth(request)
-    mgr: InteractiveSessionManager = _interactive(request)
+    mgr: InteractiveSessionManager = _interactive(request, body.scope)
     try:
         s = await mgr.act(body.action, body.args or {})
     except InteractiveError as exc:
@@ -613,7 +622,7 @@ async def interactive_action(request: Request, body: InteractiveActionRequest) -
 @router.post("/interactive/complete")
 async def interactive_complete(request: Request, body: InteractiveEndRequest) -> dict:
     _auth(request)
-    mgr: InteractiveSessionManager = _interactive(request)
+    mgr: InteractiveSessionManager = _interactive(request, body.scope)
     try:
         s = await mgr.complete(outcome=body.outcome or "completed")
     except InteractiveError as exc:
@@ -622,9 +631,9 @@ async def interactive_complete(request: Request, body: InteractiveEndRequest) ->
 
 
 @router.get("/interactive/state")
-async def interactive_state(request: Request) -> dict:
+async def interactive_state(request: Request, scope: str = "owner") -> dict:
     _auth(request)
-    s = _interactive(request).current()
+    s = _interactive(request, scope).current()
     return {"session": s.to_dict() if s else None}
 
 
@@ -690,10 +699,14 @@ class InteractiveStartRequest(BaseModel):
     purpose: str = Field(default="manual", description="amazon_signin | kdspy_setup | manual")
     marketplace: str = Field(default="us", description="marketplace code for amazon_signin")
     ttl_seconds: int | None = Field(default=None, ge=60, le=2700)
+    # owner = the shared research profile; user1 = User 1's isolated profile.
+    scope: str = Field(default="owner", description="owner | user1")
 
 class InteractiveActionRequest(BaseModel):
     action: str = Field(description="click | type | key | scroll | navigate")
     args: dict = Field(default_factory=dict)
+    scope: str = Field(default="owner", description="owner | user1")
 
 class InteractiveEndRequest(BaseModel):
     outcome: str = Field(default="completed", description="completed | cancelled")
+    scope: str = Field(default="owner", description="owner | user1")

@@ -67,6 +67,8 @@ class Session:
     elapsed_seconds: float
     error: str | None
     resume_count: int
+    # Which account owns this run: 1 = owner, 2 = "User 1".
+    user_id: int = 1
     # The session this run continues (a follow-up). None for a first run.
     parent_session_id: str | None = None
 
@@ -87,6 +89,7 @@ class Session:
             "elapsed_seconds": self.elapsed_seconds,
             "error": self.error,
             "resume_count": self.resume_count,
+            "user_id": self.user_id,
             "parent_session_id": self.parent_session_id,
         }
 
@@ -135,6 +138,7 @@ class SessionStore:
         has_images: bool = False,
         name: str | None = None,
         parent_session_id: str | None = None,
+        user_id: int = 1,
     ) -> Session:
         if mode not in (MODE_PROMPT, MODE_KEYWORDS, MODE_AUTO):
             raise SessionError(f"invalid mode {mode!r}")
@@ -146,8 +150,12 @@ class SessionStore:
             raise SessionError("mode 'auto' must not include a prompt; use 'keywords' or 'prompt'")
 
         with self.db.tx() as conn:
+            # The cap is PER USER: one account's long runs must never stop
+            # the other account from starting research.
             count = conn.execute(
-                "SELECT COUNT(*) AS n FROM research_sessions WHERE status IN ('draft','queued','running','interrupted','paused')"
+                "SELECT COUNT(*) AS n FROM research_sessions "
+                "WHERE user_id = ? AND status IN ('draft','queued','running','interrupted','paused')",
+                (int(user_id),),
             ).fetchone()["n"]
             if count >= self.config.max_sessions:
                 raise SessionError(
@@ -161,8 +169,8 @@ class SessionStore:
                 INSERT INTO research_sessions
                     (id, name, status, mode, prompt, objective, marketplaces,
                      phase, progress, created_at, updated_at, last_activity_at,
-                     parent_session_id)
-                VALUES (?, ?, 'draft', ?, ?, ?, ?, 'initializing', 0.0, ?, ?, ?, ?)
+                     parent_session_id, user_id)
+                VALUES (?, ?, 'draft', ?, ?, ?, ?, 'initializing', 0.0, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -175,6 +183,7 @@ class SessionStore:
                     now,
                     now,
                     parent_session_id,
+                    int(user_id),
                 ),
             )
         return self.get(session_id)  # type: ignore[return-value]
@@ -192,13 +201,27 @@ class SessionStore:
             raise SessionError(f"session {session_id} not found")
         return s
 
-    def list(self, include_terminal: bool = True) -> list[Session]:
-        q = "SELECT * FROM research_sessions"
+    def list(
+        self, include_terminal: bool = True, user_id: int | None = None
+    ) -> list[Session]:
+        """Sessions newest first, optionally scoped to one account.
+
+        `user_id=None` returns every account's runs — used only by the
+        owner's monitoring surface, never by a user-facing list.
+        """
+        clauses: list[str] = []
+        params: list[Any] = []
+        if user_id is not None:
+            clauses.append("user_id = ?")
+            params.append(int(user_id))
         if not include_terminal:
-            q += " WHERE status IN ('draft','queued','running','interrupted','paused')"
+            clauses.append("status IN ('draft','queued','running','interrupted','paused')")
+        q = "SELECT * FROM research_sessions"
+        if clauses:
+            q += " WHERE " + " AND ".join(clauses)
         q += " ORDER BY created_at DESC"
         with self.db.read() as conn:
-            rows = conn.execute(q).fetchall()
+            rows = conn.execute(q, params).fetchall()
         return [self._row_to_session(r) for r in rows]
 
     # --------------------------------------------------------------- mutate
@@ -372,6 +395,7 @@ class SessionStore:
             elapsed_seconds=row["elapsed_seconds"],
             error=row["error"],
             resume_count=row["resume_count"],
+            user_id=int(_row_optional(row, "user_id") or 1),
             parent_session_id=_row_optional(row, "parent_session_id"),
         )
 

@@ -5,6 +5,9 @@
   "use strict";
 
   const TOKEN_KEY = "resurreccion_token";
+  // Who is signed in. "owner" sees the full instrument (browser, KDSpy Pro,
+  // User 1 monitoring); "user" is User 1 and sees only their own research.
+  const me = { username: "", role: "owner", user_id: 1 };
   const state = {
     sessions: [], current: null, counts: null,
     traceAfter: 0, view: "research",
@@ -92,6 +95,22 @@
     $("#login-view").classList.remove("hidden");
     $("#app-view").style.display = "none";
     stopAllStreams();
+  }
+
+  function applyRole() {
+    // One attribute drives every owner-only surface (see styles.css). The
+    // backend enforces the same split; this only keeps the UI honest.
+    document.body.dataset.role = me.role === "owner" ? "owner" : "user";
+  }
+
+  async function loadMe() {
+    try {
+      const data = await api("/api/auth/me");
+      me.username = data.username || "";
+      me.role = data.role === "user" ? "user" : "owner";
+      me.user_id = Number(data.user_id) || 1;
+    } catch { me.role = "owner"; }
+    applyRole();
   }
 
   function showApp() {
@@ -1634,6 +1653,12 @@
   async function loadFollowupButton(sid) {
     const host = $("#rep-followup");
     if (!host) return;
+    // A run from another account (owner monitoring User 1) is read-only here:
+    // a follow-up would be created FOR that account from the owner's session.
+    if (me.role === "owner" && !state.sessions.some((s) => s.id === sid)) {
+      host.innerHTML = "";
+      return;
+    }
     // The button exists even with an empty adjacency ledger: continuing a run
     // is about the run's record, not about one section of it.
     host.innerHTML = `<button class="btn small primary" id="rep-followup-btn">Start follow-up research</button>`;
@@ -1950,12 +1975,15 @@
   const rb = {
     session: null, timer: null, pollTimer: null, busy: false, signedInNotified: false,
     zoom: 1,
+    // owner = the shared research browser; user1 = User 1's isolated profile.
+    scope: "owner",
   };
 
   const RB_HINT_DEFAULT = "Tap to click · swipe to scroll · pinch or ＋/− to zoom";
 
-  function rbShow(session) {
+  function rbShow(session, scope = "owner") {
     rb.session = session;
+    rb.scope = scope === "user1" ? "user1" : "owner";
     rb.signedInNotified = false;
     $("#rbrowser").classList.remove("hidden");
     document.body.style.overflow = "hidden";
@@ -1988,7 +2016,10 @@
     wrap.querySelectorAll(".rb-tab").forEach((b) =>
       b.addEventListener("click", async () => {
         const { session } = await api("/api/browser/interactive/action", {
-          method: "POST", body: JSON.stringify({ action: "switch_tab", args: { index: +b.dataset.i } }),
+          method: "POST",
+          body: JSON.stringify({
+            action: "switch_tab", args: { index: +b.dataset.i }, scope: rb.scope,
+          }),
         });
         rb.session = session;
         renderRbTabs();
@@ -2013,7 +2044,7 @@
     if (!rb.session || rb.busy) return;
     rb.busy = true;
     try {
-      const res = await fetch("/api/browser/interactive/frame", { headers: authHeaders() });
+      const res = await fetch(`/api/browser/interactive/frame?scope=${rb.scope}`, { headers: authHeaders() });
       if (res.ok) {
         const { frame } = await res.json();
         const img = $("#rb-frame");
@@ -2026,7 +2057,7 @@
         $("#rb-off").textContent = res.status === 404 ? "Remote browser is off." : "Reconnecting…";
       }
       // Refresh TTL + URL from state endpoint (cheap, no image).
-      const st = await fetch("/api/browser/interactive/state", { headers: authHeaders() }).then((r) => r.json()).catch(() => null);
+      const st = await fetch(`/api/browser/interactive/state?scope=${rb.scope}`, { headers: authHeaders() }).then((r) => r.json()).catch(() => null);
       if (st?.session) {
         const prevTabCount = rb.session?.tabs?.length ?? 0;
         rb.session = st.session;
@@ -2077,7 +2108,7 @@
     if (!rb.session) return;
     try {
       const data = await api("/api/browser/interactive/action", {
-        method: "POST", body: JSON.stringify({ action, args }),
+        method: "POST", body: JSON.stringify({ action, args, scope: rb.scope }),
       });
       rb.session = data.session;
       $("#rb-url").textContent = data.session.url || "—";
@@ -2109,7 +2140,7 @@
     const id = rb.session.id;
     rbHide();
     void id;
-    try { await api("/api/browser/interactive/complete", { method: "POST", body: JSON.stringify({ outcome: "completed" }) }); } catch {}
+    try { await api("/api/browser/interactive/complete", { method: "POST", body: JSON.stringify({ outcome: "completed", scope: rb.scope }) }); } catch {}
     refreshSettings();
   }
 
@@ -2365,23 +2396,29 @@
     }, { passive: true });
   }
 
-  async function openInteractive(purpose, marketplace) {
+  async function openInteractive(purpose, marketplace, scope = "owner") {
     try {
       const data = await api("/api/browser/interactive/start", {
-        method: "POST", body: JSON.stringify({ purpose, marketplace: marketplace || "us" }),
+        method: "POST",
+        body: JSON.stringify({ purpose, marketplace: marketplace || "us", scope }),
       });
-      rbShow(data.session);
+      rbShow(data.session, scope);
     } catch (e) { toast(e.message); }
   }
 
   // ---------- settings ----------
   async function refreshSettings() {
     try {
-      const [az, kd, bs] = await Promise.all([
-        api("/api/browser/auth/amazon").catch(() => null),
-        api("/api/browser/extensions/kdspy").catch(() => null),
-        api("/api/browser/extensions/book-scout").catch(() => null),
-      ]);
+      // Owner-only state. User 1's account never calls these (the backend
+      // refuses them anyway): their Settings shows no KDSpy Pro login or note.
+      const isOwner = me.role === "owner";
+      const [az, kd, bs] = isOwner
+        ? await Promise.all([
+          api("/api/browser/auth/amazon").catch(() => null),
+          api("/api/browser/extensions/kdspy").catch(() => null),
+          api("/api/browser/extensions/book-scout").catch(() => null),
+        ])
+        : [null, null, null];
       const setChip = (id, ok, warn) => {
         const c = $(id);
         c.textContent = ok ? "ready" : warn ? "attention" : "—";
@@ -2391,17 +2428,21 @@
       // labeled with its base domain. Served by the catalog endpoint so the
       // frontend can never drift from the real domains.
       const mktByCode = {};
-      try {
-        const opts = await api("/api/browser/auth/amazon/signin-options");
-        const list = opts.options || [];
-        list.forEach((o) => { mktByCode[o.code] = o.domain; });
-        const wrap = $("#set-amazon-signins");
-        wrap.innerHTML = list.map((o) =>
-          `<button class="btn small signin-mkt" data-mkt="${esc(o.code)}" title="Sign in to ${esc(o.name)}">${esc(o.domain)}</button>`
-        ).join("");
-        wrap.querySelectorAll(".signin-mkt").forEach((b) =>
-          b.addEventListener("click", () => openInteractive("amazon_signin", b.dataset.mkt)));
-      } catch {}
+      // The Amazon session lives in the OWNER's browser profile; User 1 must
+      // never be offered a button into it (nor the KDSpy controls below).
+      if (isOwner) {
+        try {
+          const opts = await api("/api/browser/auth/amazon/signin-options");
+          const list = opts.options || [];
+          list.forEach((o) => { mktByCode[o.code] = o.domain; });
+          const wrap = $("#set-amazon-signins");
+          wrap.innerHTML = list.map((o) =>
+            `<button class="btn small signin-mkt" data-mkt="${esc(o.code)}" title="Sign in to ${esc(o.name)}">${esc(o.domain)}</button>`
+          ).join("");
+          wrap.querySelectorAll(".signin-mkt").forEach((b) =>
+            b.addEventListener("click", () => openInteractive("amazon_signin", b.dataset.mkt)));
+        } catch {}
+      }
       if (az) {
         const ok = az.auth?.status === "authenticated";
         // Where the owner actually signed in (marker survives later walls).
@@ -2486,6 +2527,65 @@
       const m = await api("/api/methodology");
       $("#set-version").textContent = `${m.title || "9-phase methodology"} · Resurrección`;
     } catch {}
+    if (me.role === "owner") loadMonitor();
+  }
+
+  // ---------- owner-only: monitored User 1 activity ----------
+  // Every run with its initial prompt/mode, token spend and reports, between
+  // any two dates. User 1 never sees or calls this.
+  async function loadMonitor() {
+    if (me.role !== "owner") return;
+    const qs = new URLSearchParams();
+    const from = $("#mon-from")?.value || "";
+    const to = $("#mon-to")?.value || "";
+    if (from) qs.set("from", from);
+    if (to) qs.set("to", to);
+    const list = $("#mon-list");
+    if (!list) return;
+    try {
+      const data = await api(`/api/owner/runs?${qs.toString()}`);
+      const s = data.summary || {};
+      $("#mon-runs").textContent = s.runs ?? 0;
+      $("#mon-tokens").textContent = Number(s.tokens || 0).toLocaleString();
+      $("#mon-cost").textContent = `$${Number(s.cost_usd || 0).toFixed(4)}`;
+      $("#mon-range-note").textContent =
+        `${s.runs || 0} run(s) · ${s.model_calls || 0} model calls · `
+        + (from || to
+          ? `from ${from || "the beginning"} to ${to || "now"}`
+          : "all time");
+      const runs = data.runs || [];
+      list.innerHTML = runs.map((r) => {
+        const u = r.usage || {};
+        const tokens = Number(u.prompt_tokens || 0) + Number(u.completion_tokens || 0);
+        const prompt = r.initial_prompt
+          || (r.mode === "auto" ? "(autonomous run — no brief given)" : "(no brief)");
+        const reports = (r.reports || []).map((rep) =>
+          `<button class="btn small ghost mon-rep" data-sid="${esc(r.id)}" data-rid="${esc(rep.id)}" data-title="${esc(rep.title)}">${esc(String(rep.title || "Report").slice(0, 42))}</button>`
+        ).join("");
+        return `<div class="mon-run">
+          <div class="mon-top"><span class="mon-name">${esc(r.name)}</span>${statusChip(r.status)}</div>
+          <div class="mon-meta">${esc(PHASE_LABEL[r.phase] || r.phase)} · ${esc(r.mode)} · ${esc(fmtClock(r.created_at))} · ${fmtElapsed(r.elapsed_seconds)} · ${tokens.toLocaleString()} tok${Number(u.cost_usd || 0) > 0 ? ` · $${Number(u.cost_usd).toFixed(4)}` : ""}</div>
+          <details><summary>Initial prompt</summary><pre>${esc(prompt)}</pre></details>
+          ${reports ? `<div class="mon-reports">${reports}</div>` : `<div class="muted" style="font-size:0.72rem;margin-top:6px">No reports yet</div>`}
+        </div>`;
+      }).join("") || `<p class="muted" style="font-size:0.8rem;margin:10px 0 0">No runs in this range.</p>`;
+      list.querySelectorAll(".mon-rep").forEach((b) =>
+        b.addEventListener("click", () => {
+          setView("reports");
+          openReport(b.dataset.sid, b.dataset.rid, b.dataset.title);
+        }));
+    } catch (e) {
+      list.innerHTML = `<p class="error-text" style="font-size:0.8rem">${esc(e.message)}</p>`;
+    }
+  }
+
+  function bindMonitor() {
+    $("#mon-apply").addEventListener("click", loadMonitor);
+    $("#mon-reset").addEventListener("click", () => {
+      $("#mon-from").value = "";
+      $("#mon-to").value = "";
+      loadMonitor();
+    });
   }
 
   // ---------- Scrivy Book Scout: install + live verification ----------
@@ -2663,6 +2763,18 @@
 
   // ---------- login ----------
   function bindAuth() {
+    // Eye at the end of the password field: tap to read what you typed (or
+    // are typing), tap again to hide it.
+    const eye = $("#login-pw-eye");
+    if (eye) eye.addEventListener("click", () => {
+      const input = $("#login-password");
+      const show = input.type === "password";
+      input.type = show ? "text" : "password";
+      eye.setAttribute("aria-pressed", show ? "true" : "false");
+      eye.setAttribute("aria-label", show ? "Hide password" : "Show password");
+      eye.title = show ? "Hide password" : "Show password";
+      input.focus();
+    });
     $("#login-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const err = $("#login-error");
@@ -2674,6 +2786,8 @@
           body: JSON.stringify({ username: $("#login-username").value, password: $("#login-password").value }),
         });
         localStorage.setItem(TOKEN_KEY, data.token);
+        // The account decides which surfaces exist (owner vs User 1).
+        await loadMe();
         showApp();
       } catch (ex) { err.textContent = ex.message; err.hidden = false; }
     });
@@ -2681,7 +2795,9 @@
       try { await api("/api/auth/logout", { method: "POST" }); } catch {}
       localStorage.removeItem(TOKEN_KEY);
       state.current = null; state.sessions = []; state.liveSessionId = null;
+      me.username = "";
       showLogin();
+      $("#login-password").value = "";
     });
   }
 
@@ -2694,13 +2810,20 @@
     bindKdspyUpload();
     bindBookScout();
     bindOwnerMessages();
+    bindMonitor();
+    // Second KDSpy Pro sign-in: User 1's own isolated browser.
+    const u1 = $("#set-kdspy-user1");
+    if (u1) u1.addEventListener("click", () => openInteractive("kdspy_setup", null, "user1"));
   }
 
   async function init() {
     bindAuth(); bindTabbar(); bindStartResearch();
     if (!localStorage.getItem(TOKEN_KEY)) { showLogin(); return; }
-    try { await api("/api/auth/me"); showApp(); }
-    catch { localStorage.removeItem(TOKEN_KEY); showLogin(); }
+    try {
+      await api("/api/auth/me");
+      await loadMe();
+      showApp();
+    } catch { localStorage.removeItem(TOKEN_KEY); showLogin(); }
   }
 
   init();

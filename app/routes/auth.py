@@ -4,7 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel
 
-from app.routes.deps import AUTH_COOKIE_NAME, get_auth, require_owner_sync
+from app.routes.deps import AUTH_COOKIE_NAME, get_auth, require_user_sync
 from app.security import AuthError
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -48,9 +48,18 @@ def logout(request: Request, response: Response) -> dict:
 
 @router.get("/me")
 def me(request: Request) -> dict:
+    """Who this token belongs to (either account).
+
+    The dashboard uses `role` to decide which surfaces exist at all: the
+    owner gets Settings (browser, KDSpy Pro, monitoring); User 1 gets their
+    own research app only.
+    """
     try:
-        require_owner_sync(request)
+        identity = require_user_sync(request)
     except AuthError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
-    service = get_auth(request)
-    return {"username": service.config.owner_username}
+    return {
+        "username": identity.username,
+        "role": identity.role,
+        "user_id": identity.user_id,
+    }

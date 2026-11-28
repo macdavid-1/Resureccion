@@ -161,10 +161,14 @@ class InteractiveSessionManager:
         windows: LoginWindowStore,
         *,
         on_frame: Callable[[str, bytes], None] | None = None,
+        profile: str = "kdspy",
     ) -> None:
         self.config = config
         self.browser = browser
         self.windows = windows
+        # Which persistent profile this session drives. "kdspy" is the
+        # shared research profile; "user1" is User 1's own isolated browser.
+        self.profile = profile or "kdspy"
         self._on_frame = on_frame
         self._session: InteractiveSession | None = None
         self._lock = asyncio.Lock()
@@ -211,7 +215,13 @@ class InteractiveSessionManager:
             "cancelled": WINDOW_CANCELLED,
         }.get(status, WINDOW_EXPIRED)
         for w in self.windows.list(status=WINDOW_OPEN):
-            if getattr(w, "account", None) == "interactive":
+            # Only THIS profile's window: the owner's sign-in and User 1's
+            # isolated sign-in are separate sessions that must never retire
+            # each other's durable row.
+            if (
+                getattr(w, "account", None) == "interactive"
+                and getattr(w, "profile", self.profile) == self.profile
+            ):
                 self.windows.set_status(
                     w.id, win_status, {"purpose": s.purpose, "outcome": status}
                 )
@@ -279,7 +289,7 @@ class InteractiveSessionManager:
                 session.last_title = ""
             self._session = session
             # Durable record for the owner UI.
-            self.windows.create("interactive", "kdspy", ttl)
+            self.windows.create("interactive", self.profile, ttl)
             return session
 
     # ------------------------------------------------------- sign-in detection
@@ -701,7 +711,10 @@ class InteractiveSessionManager:
         s.active = 0
         row = self.windows.list(status="open")
         for w in row:
-            if getattr(w, "account", None) == "interactive":
+            if (
+                getattr(w, "account", None) == "interactive"
+                and getattr(w, "profile", self.profile) == self.profile
+            ):
                 self.windows.set_status(
                     w.id, WINDOW_COMPLETED if s.status == "completed" else WINDOW_CANCELLED,
                     {"purpose": s.purpose, "outcome": s.status},

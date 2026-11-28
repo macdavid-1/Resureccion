@@ -7,15 +7,18 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.research_data import ResearchNoteStore
-from app.routes.deps import require_owner_sync
-from app.security import AuthError
+from app.routes.deps import require_user_sync
+from app.security import AuthError, AuthIdentity
 
 router = APIRouter(prefix="/api/sessions", tags=["sessions"])
 
 
-def _auth(request: Request) -> None:
+def _auth(request: Request) -> AuthIdentity:
+    """Any signed-in account. Cross-account access is refused in main.py's
+    tenant-scope middleware (a session id from another account reads as 404).
+    """
     try:
-        require_owner_sync(request)
+        return require_user_sync(request)
     except AuthError as exc:
         raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
 
@@ -43,9 +46,9 @@ class UpdateSessionRequest(BaseModel):
 
 @router.get("")
 async def list_sessions(request: Request, include_terminal: bool = True) -> dict:
-    _auth(request)
+    identity = _auth(request)
     st = request.app.state
-    rows = st.sessions.list(include_terminal=include_terminal)
+    rows = st.sessions.list(include_terminal=include_terminal, user_id=identity.user_id)
     # Batched counters: one grouped query for the whole archive (mobile).
     counts = st.sessions.counts_many([s.id for s in rows])
     out = []
@@ -58,7 +61,7 @@ async def list_sessions(request: Request, include_terminal: bool = True) -> dict
 
 @router.post("")
 async def create_session(body: CreateSessionRequest, request: Request) -> dict:
-    _auth(request)
+    identity = _auth(request)
     st = request.app.state
     try:
         s = st.sessions.create(
@@ -67,6 +70,7 @@ async def create_session(body: CreateSessionRequest, request: Request) -> dict:
             objective=body.objective,
             marketplaces=body.marketplaces,
             has_images=body.has_images,
+            user_id=identity.user_id,
         )
         st.agent.initialize(s.id)
         st.browser.ensure(s.id)
@@ -412,6 +416,8 @@ async def start_follow_up(
             has_images=bool(body.has_images),
             name=f"Follow-up — {parent.name}"[:120],
             parent_session_id=session_id,
+            # A follow-up belongs to the account that owns the parent run.
+            user_id=parent.user_id,
         )
         st.agent.initialize(session.id)
         st.browser.ensure(session.id)

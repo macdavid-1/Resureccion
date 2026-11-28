@@ -1,11 +1,12 @@
 """FastAPI application factory and wiring."""
 from __future__ import annotations
 
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.agent import AgentStateStore
@@ -51,6 +52,7 @@ from app.routes import auth as auth_routes
 from app.routes import browser as browser_routes
 from app.routes import misc as misc_routes
 from app.routes import monitoring as monitoring_routes
+from app.routes import owner as owner_routes
 from app.routes import relay as relay_routes
 from app.routes import sessions as session_routes
 from app.runner_registry import RunnerRegistry
@@ -62,6 +64,54 @@ from app.trace import ActivityTrace
 from app.uploads import UploadStore
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+# User agents that are unambiguously AI crawlers / automation. The wall below
+# answers them with a hard error; a human browser never sends any of these, so
+# interactive use is untouched. Deliberately NOT a generic "bot" match: search
+# engine crawlers, link previews and uptime monitors keep working.
+_AI_CRAWLER_TOKENS = (
+    "gptbot",
+    "oai-searchbot",
+    "chatgpt-user",
+    "claudebot",
+    "claude-web",
+    "anthropic-ai",
+    "claude-searchbot",
+    "perplexitybot",
+    "perplexity-user",
+    "ccbot",
+    "google-extended",
+    "bytespider",
+    "applebot-extended",
+    "meta-externalagent",
+    "meta-externalfetcher",
+    "facebookbot",
+    "amazonbot",
+    "cohere-ai",
+    "diffbot",
+    "youbot",
+    "timpibot",
+    "omgili",
+    "imagesiftbot",
+    "scrapy",
+    "headlesschrome",
+    "puppeteer",
+    "playwright",
+    "selenium",
+)
+
+
+def _is_ai_crawler(request: Request) -> bool:
+    ua = (request.headers.get("user-agent") or "").strip().lower()
+    if not ua:
+        return False
+    return any(token in ua for token in _AI_CRAWLER_TOKENS)
+
+
+# A research session id is a uuid4 hex (`SessionStore.create`). Only paths
+# that name a specific session are tenant-scoped; the collection routes are
+# already filtered by account in their handlers.
+_SESSION_ID_PATH = re.compile(r"^/api/sessions/([0-9a-fA-F]{16,64})(?:/|$)")
 
 
 def create_app() -> FastAPI:
@@ -122,6 +172,22 @@ def create_app() -> FastAPI:
             app.state.kdspy,
             app.state.browser_evidence,
             book_scout=app.state.book_scout,
+        )
+        # User 1's OWN browser: a second persistent Camoufox profile that
+        # shares no cookies, sessions or KDSpy license with the owner's. It
+        # launches lazily, only when the owner opens the KDSpy Pro sign-in,
+        # so the second browser costs nothing while it is unused.
+        app.state.user1_browser = BrowserManager(
+            config,
+            None,
+            app.state.browser_evidence,
+            profile=config.user1_browser_profile,
+        )
+        app.state.user1_interactive = InteractiveSessionManager(
+            config,
+            app.state.user1_browser,
+            app.state.login_windows,
+            profile=config.user1_browser_profile,
         )
         app.state.amazon_auth = AmazonAuthManager(
             config, app.state.browser_manager, app.state.browser_auth, app.state.login_windows
@@ -202,9 +268,11 @@ def create_app() -> FastAPI:
         )
 
         app.state.auth = AuthService(db, config)
-        # Seed the owner row only when credentials are configured. In dev/preview
-        # without OWNER_PASSWORD_HASH the app still boots (login is impossible,
-        # so nothing is exposed); production must set the env or login fails.
+        # Seed BOTH accounts only when owner credentials are configured. In
+        # dev/preview without OWNER_PASSWORD_HASH the app still boots (login is
+        # impossible, so nothing is exposed); production must set the env or
+        # login fails. User 1 is installed with no password: their first
+        # sign-in claims it.
         if config.owner_password_hash:
             app.state.auth.ensure_user()
         app.state.jobs.reconcile_on_boot()
@@ -251,6 +319,10 @@ def create_app() -> FastAPI:
         except Exception:
             pass
         await app.state.browser_manager.shutdown()
+        try:
+            await app.state.user1_browser.shutdown()
+        except Exception:
+            pass
         db.close()
 
     app = FastAPI(title="Resurrección", version="0.3.0", lifespan=lifespan)
@@ -261,6 +333,7 @@ def create_app() -> FastAPI:
     app.include_router(browser_routes.router)
     app.include_router(monitoring_routes.router)
     app.include_router(relay_routes.router)
+    app.include_router(owner_routes.router)
 
     @app.exception_handler(AuthError)
     async def auth_error_handler(_: Request, exc: AuthError) -> JSONResponse:
@@ -293,6 +366,55 @@ def create_app() -> FastAPI:
         @app.get("/")
         async def index() -> FileResponse:
             return index_response(STATIC_DIR)
+
+    @app.get("/robots.txt", include_in_schema=False)
+    async def robots() -> PlainTextResponse:
+        """Crawlers are not welcome: every path is off limits."""
+        return PlainTextResponse(
+            "User-agent: *\nDisallow: /\n",
+            headers={"X-Robots-Tag": "noai, noindex, nofollow"},
+        )
+
+    @app.middleware("http")
+    async def _tenant_scope(request: Request, call_next):
+        """A session id from another account reads as 404, not as data.
+
+        Anyone may read anything they own; the owner may read every run (that
+        is the monitoring surface). User 1 may never reach the owner's runs.
+        """
+        match = _SESSION_ID_PATH.match(request.url.path)
+        if match and hasattr(request.app.state, "sessions"):
+            from app.routes.deps import current_identity
+
+            identity = current_identity(request)
+            if identity is not None and not identity.is_owner:
+                session = request.app.state.sessions.get(match.group(1))
+                if session is None or int(session.user_id) != int(identity.user_id):
+                    return JSONResponse(
+                        status_code=404, content={"detail": "session not found"}
+                    )
+        return await call_next(request)
+
+    @app.middleware("http")
+    async def _ai_crawler_wall(request: Request, call_next):
+        """AI crawlers always get an error; human interaction is untouched.
+
+        Matching is by known crawler user agent only. A normal browser, a
+        phone, a link preview or an uptime monitor sends none of these, so
+        nothing a person does can ever meet this wall.
+        """
+        if config.block_ai_crawlers and _is_ai_crawler(request):
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": "Automated crawling is not permitted for this site."
+                },
+                headers={
+                    "X-Robots-Tag": "noai, noindex, nofollow",
+                    "Cache-Control": "no-store",
+                },
+            )
+        return await call_next(request)
 
     return app
 

@@ -890,3 +890,59 @@ textarea:focus-visible, select:focus-visible, summary:focus-visible {
 }
 .trace-item.owner .k { color: var(--ok); }
 .trace-item.owner .trace-x { color: var(--text); }
+
+/* ---------- password visibility (login eye) ---------- */
+.pw-wrap { position: relative; display: flex; align-items: center; }
+.pw-wrap input {
+  flex: 1; width: 100%;
+  /* Room for the eye so a long password never hides under it. */
+  padding-right: 46px;
+}
+.pw-eye {
+  position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 34px; height: 34px; padding: 0;
+  border: 1px solid var(--line); border-radius: 8px;
+  background: var(--bg-raise); color: var(--muted);
+  cursor: pointer; -webkit-tap-highlight-color: transparent;
+}
+.pw-eye svg {
+  width: 18px; height: 18px; fill: none;
+  stroke: currentColor; stroke-width: 1.6;
+  stroke-linecap: round; stroke-linejoin: round;
+}
+.pw-eye:hover { color: var(--text); }
+.pw-eye[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+.pw-eye[aria-pressed="true"]::after {
+  content: ""; position: absolute; left: 7px; right: 7px; top: 50%;
+  height: 1.6px; background: currentColor; transform: rotate(-45deg);
+}
+
+/* ---------- owner-only surfaces ----------
+   User 1 must never see the owner's browser / KDSpy / monitoring controls.
+   The backend refuses them too (role guard); this only keeps the UI honest. */
+body[data-role="user"] .owner-only { display: none !important; }
+
+/* ---------- owner monitoring of User 1 ---------- */
+.mon-range { flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+.mon-range .field { margin: 0; flex: 0 0 auto; }
+.mon-range input[type="date"] { min-height: 34px; padding: 4px 8px; font-size: 0.78rem; }
+.mon-run {
+  border-top: 1px solid var(--line); padding: 10px 0;
+}
+.mon-run:first-child { border-top: 0; }
+.mon-run .mon-top { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+.mon-run .mon-name { font-weight: 650; font-size: 0.86rem; }
+.mon-run .mon-meta { color: var(--muted); font-size: 0.72rem; margin-top: 2px; }
+.mon-run details { margin-top: 6px; }
+.mon-run summary {
+  cursor: pointer; color: var(--muted); font-size: 0.74rem;
+  text-transform: uppercase; letter-spacing: 0.06em;
+}
+.mon-run pre {
+  margin: 6px 0 0; padding: 8px 10px; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--bg-raise);
+  font-size: 0.76rem; white-space: pre-wrap; word-break: break-word;
+  max-height: 180px; overflow-y: auto;
+}
+.mon-reports { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }

@@ -26,11 +26,16 @@ CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER NOT NULL
 );
 
+-- Two users, installed together: id 1 is the owner, id 2 is "User 1".
+-- User 1's password_hash starts EMPTY on purpose: their first sign-in with
+-- the exact username claims the account by saving the typed password.
 CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
+    id INTEGER PRIMARY KEY,
     username TEXT NOT NULL UNIQUE,
-    password_hash TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    password_hash TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT 'owner',
+    created_at TEXT NOT NULL,
+    claimed_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS auth_sessions (
@@ -56,8 +61,10 @@ CREATE TABLE IF NOT EXISTS research_sessions (
     elapsed_seconds REAL NOT NULL DEFAULT 0.0,
     error TEXT,
     resume_count INTEGER NOT NULL DEFAULT 0,
-    parent_session_id TEXT
+    parent_session_id TEXT,
+    user_id INTEGER NOT NULL DEFAULT 1
 );
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON research_sessions(user_id, created_at);
 
 CREATE TABLE IF NOT EXISTS research_jobs (
     id TEXT PRIMARY KEY,
@@ -589,50 +596,110 @@ class Database:
             yield self._conn
 
     # ------------------------------------------------------------- migration
+    @staticmethod
+    def _rebuild_users_if_single_row(conn: sqlite3.Connection) -> None:
+        """Drop the old `CHECK (id = 1)` so the second user can exist.
+
+        SQLite cannot drop a CHECK constraint, so the table is rebuilt. The
+        single existing row (the owner) is copied verbatim; `role` and
+        `claimed_at` are added. Foreign keys are disabled by the caller around
+        this migration, because dropping the parent table of auth_sessions
+        would otherwise violate the constraint for existing sessions.
+        """
+        found = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'"
+        ).fetchone()
+        if found is None:
+            return  # fresh database — the schema below creates it correctly
+        ddl = (found["sql"] or "").replace("\n", " ")
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        single_row_check = "CHECK (id = 1)" in ddl or "CHECK(id=1)" in ddl
+        if not single_row_check and "role" in cols and "claimed_at" in cols:
+            return  # already migrated
+        conn.execute(
+            """
+            CREATE TABLE users_new (
+                id INTEGER PRIMARY KEY,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT 'owner',
+                created_at TEXT NOT NULL,
+                claimed_at TEXT
+            )
+            """
+        )
+        role_expr = "role" if "role" in cols else "'owner'"
+        claimed_expr = "claimed_at" if "claimed_at" in cols else "NULL"
+        conn.execute(
+            f"INSERT INTO users_new (id, username, password_hash, role, created_at, claimed_at) "
+            f"SELECT id, username, password_hash, {role_expr}, created_at, {claimed_expr} FROM users"
+        )
+        conn.execute("DROP TABLE users")
+        conn.execute("ALTER TABLE users_new RENAME TO users")
+
     def _migrate(self) -> None:
-        with self.tx() as conn:
-            # v2->v3: add export executor columns to existing databases.
-            cols = {r["name"] for r in conn.execute("PRAGMA table_info(export_jobs)").fetchall()}
-            if cols and "attempts" not in cols:
-                conn.execute("ALTER TABLE export_jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
-            if cols and "started_at" not in cols:
-                conn.execute("ALTER TABLE export_jobs ADD COLUMN started_at TEXT")
-            if cols and "finished_at" not in cols:
-                conn.execute("ALTER TABLE export_jobs ADD COLUMN finished_at TEXT")
-            # v7->v8: follow-up runs record the session they continue, so the
-            # dashboard can show the lineage and the brief stays auditable.
-            scols = {r["name"] for r in conn.execute("PRAGMA table_info(research_sessions)").fetchall()}
-            if scols and "parent_session_id" not in scols:
-                conn.execute("ALTER TABLE research_sessions ADD COLUMN parent_session_id TEXT")
-            # v10->v11: conversations became first-class (a run can have many),
-            # so messages carry the thread they belong to. Existing report
-            # threads become one chat each, keyed by their report id.
-            mcols = {r["name"] for r in conn.execute("PRAGMA table_info(report_chat_messages)").fetchall()}
-            if mcols and "chat_id" not in mcols:
-                conn.execute(
-                    "ALTER TABLE report_chat_messages ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''"
-                )
-            conn.executescript(_SCHEMA)
-            if mcols:
-                conn.execute(
-                    "UPDATE report_chat_messages SET chat_id = report_id WHERE chat_id = ''"
-                )
-                conn.execute(
-                    "INSERT OR IGNORE INTO chats (id, session_id, report_id, title, created_at, updated_at)"
-                    " SELECT report_id, session_id, report_id, '', MIN(created_at), MAX(created_at)"
-                    " FROM report_chat_messages GROUP BY session_id, report_id"
-                )
-            # v4->v5: prune old live-view frames for databases created earlier.
-            # (New databases get the table fresh; nothing to migrate.)
-            row = conn.execute("SELECT version FROM schema_version").fetchone()
-            if row is None:
-                conn.execute("INSERT INTO schema_version (version) VALUES (?)", (_SCHEMA_VERSION,))
-            elif row["version"] < _SCHEMA_VERSION:
-                conn.execute("UPDATE schema_version SET version = ?", (_SCHEMA_VERSION,))
-            elif row["version"] > _SCHEMA_VERSION:
-                raise RuntimeError(
-                    f"Database schema version {row['version']} is newer than supported {_SCHEMA_VERSION}"
-                )
+        # Foreign keys must be OFF while the users table is rebuilt (see
+        # _rebuild_users_if_single_row). A PRAGMA inside a transaction is a
+        # no-op, so it is toggled around the transaction, not inside it.
+        if self._conn is not None:
+            self._conn.execute("PRAGMA foreign_keys=OFF")
+        try:
+            with self.tx() as conn:
+                # v8->v9: two users, installed together. The old single-row
+                # table carried a CHECK (id = 1) that made a second account
+                # impossible, so it is rebuilt before anything reads it.
+                self._rebuild_users_if_single_row(conn)
+                # v2->v3: add export executor columns to existing databases.
+                cols = {r["name"] for r in conn.execute("PRAGMA table_info(export_jobs)").fetchall()}
+                if cols and "attempts" not in cols:
+                    conn.execute("ALTER TABLE export_jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+                if cols and "started_at" not in cols:
+                    conn.execute("ALTER TABLE export_jobs ADD COLUMN started_at TEXT")
+                if cols and "finished_at" not in cols:
+                    conn.execute("ALTER TABLE export_jobs ADD COLUMN finished_at TEXT")
+                # v7->v8: follow-up runs record the session they continue, so the
+                # dashboard can show the lineage and the brief stays auditable.
+                scols = {r["name"] for r in conn.execute("PRAGMA table_info(research_sessions)").fetchall()}
+                if scols and "parent_session_id" not in scols:
+                    conn.execute("ALTER TABLE research_sessions ADD COLUMN parent_session_id TEXT")
+                # v8->v9: every research run belongs to a user. Runs that
+                # predate the second account are the owner's (id 1).
+                if scols and "user_id" not in scols:
+                    conn.execute(
+                        "ALTER TABLE research_sessions ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1"
+                    )
+                # v10->v11: conversations became first-class (a run can have many),
+                # so messages carry the thread they belong to. Existing report
+                # threads become one chat each, keyed by their report id.
+                mcols = {r["name"] for r in conn.execute("PRAGMA table_info(report_chat_messages)").fetchall()}
+                if mcols and "chat_id" not in mcols:
+                    conn.execute(
+                        "ALTER TABLE report_chat_messages ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''"
+                    )
+                conn.executescript(_SCHEMA)
+                if mcols:
+                    conn.execute(
+                        "UPDATE report_chat_messages SET chat_id = report_id WHERE chat_id = ''"
+                    )
+                    conn.execute(
+                        "INSERT OR IGNORE INTO chats (id, session_id, report_id, title, created_at, updated_at)"
+                        " SELECT report_id, session_id, report_id, '', MIN(created_at), MAX(created_at)"
+                        " FROM report_chat_messages GROUP BY session_id, report_id"
+                    )
+                # v4->v5: prune old live-view frames for databases created earlier.
+                # (New databases get the table fresh; nothing to migrate.)
+                row = conn.execute("SELECT version FROM schema_version").fetchone()
+                if row is None:
+                    conn.execute("INSERT INTO schema_version (version) VALUES (?)", (_SCHEMA_VERSION,))
+                elif row["version"] < _SCHEMA_VERSION:
+                    conn.execute("UPDATE schema_version SET version = ?", (_SCHEMA_VERSION,))
+                elif row["version"] > _SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema version {row['version']} is newer than supported {_SCHEMA_VERSION}"
+                    )
+        finally:
+            if self._conn is not None:
+                self._conn.execute("PRAGMA foreign_keys=ON")
 
 
 _db: Database | None = None

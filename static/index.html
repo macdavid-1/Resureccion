@@ -23,7 +23,18 @@
         <div class="field"><label for="login-username">Username</label>
           <input id="login-username" autocomplete="username" required></div>
         <div class="field"><label for="login-password">Password</label>
-          <input id="login-password" type="password" autocomplete="current-password" required></div>
+          <div class="pw-wrap">
+            <input id="login-password" type="password" autocomplete="current-password" required>
+            <!-- Toggle the password's visibility while typing: tap the eye to
+                 read what you typed, tap again to hide it. -->
+            <button type="button" id="login-pw-eye" class="pw-eye"
+                    aria-label="Show password" aria-pressed="false" title="Show password">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M1.5 12S5.5 5 12 5s10.5 7 10.5 7-4 7-10.5 7S1.5 12 1.5 12z"/>
+                <circle cx="12" cy="12" r="3.2"/>
+              </svg>
+            </button>
+          </div></div>
         <button type="submit" class="btn primary block">Sign in</button>
         <p id="login-error" class="error-text" hidden></p>
       </form>
@@ -236,7 +247,7 @@
           <h1>Settings</h1>
         </div>
         <div class="panel">
-          <div class="set-row set-col">
+          <div class="set-row set-col owner-only">
             <div>
               <div class="set-k">Amazon authentication</div>
               <div class="set-d" id="set-amazon-state">Checking…</div>
@@ -255,7 +266,7 @@
             </div>
             <span class="chip" id="set-model-chip">—</span>
           </div>
-          <div class="set-row set-col">
+          <div class="set-row set-col owner-only">
             <div>
               <div class="set-k">KDSpy Pro extension</div>
               <div class="set-d" id="set-kdspy-state">Checking…</div>
@@ -266,7 +277,7 @@
               <button class="btn small" id="set-kdspy-open">Install from Web Store</button>
             </div>
           </div>
-          <div class="set-row set-col" id="kdspy-firefox-row">
+          <div class="set-row set-col owner-only" id="kdspy-firefox-row">
             <div>
               <div class="set-k">KDSpy Firefox add-on <span class="muted">· camoufox engine</span></div>
               <div class="set-d" id="set-kdspy-fx-state">Checking…</div>
@@ -276,7 +287,17 @@
               <button class="btn small" id="kdspy-pick-xpi">Upload XPI</button>
             </div>
           </div>
-          <div class="set-row" hidden id="kdspy-upload-row">
+          <!-- KDSpy Pro for User 1: opens User 1's OWN isolated browser (a
+               separate persistent profile), never the owner's session. -->
+          <div class="set-row set-col owner-only">
+            <div>
+              <div class="set-k">KDSpy Pro — User 1 sign-in</div>
+              <div class="set-d">Opens User 1's isolated browser, which shares
+                no profile, cookies or license with yours.</div>
+            </div>
+            <button class="btn small" id="set-kdspy-user1">Open User 1 sign-in</button>
+          </div>
+          <div class="set-row owner-only" hidden id="kdspy-upload-row">
             <div style="flex:1">
               <div class="set-d">Installs the official KDSpy package from the Chrome Web Store, verified against its pinned store ID. Your kdspy.com sign-in for license activation happens in the browser that opens next.</div>
               <div class="row mt8" style="gap:8px">
@@ -286,7 +307,7 @@
               <div class="muted mono" id="kdspy-upload-status" style="font-size:0.72rem; margin-top:8px"></div>
             </div>
           </div>
-          <div class="set-row set-col" id="book-scout-row">
+          <div class="set-row set-col owner-only" id="book-scout-row">
             <div>
               <div class="set-k">Scrivy Book Scout <span class="muted">· BSR on search results</span></div>
               <div class="set-d" id="set-bs-state">Checking…</div>
@@ -298,10 +319,41 @@
               <button class="btn small ghost" id="set-bs-verify">Verify live</button>
             </div>
           </div>
-          <input type="file" id="kdspy-zip-input" accept=".zip,application/zip" class="hidden">
-          <input type="file" id="kdspy-files-input" multiple class="hidden">
-          <input type="file" id="kdspy-xpi-input" accept=".xpi,.zip,application/zip" class="hidden">
+          <input type="file" id="kdspy-zip-input" accept=".zip,application/zip" class="hidden owner-only">
+          <input type="file" id="kdspy-files-input" multiple class="hidden owner-only">
+          <input type="file" id="kdspy-xpi-input" accept=".xpi,.zip,application/zip" class="hidden owner-only">
         </div>
+
+        <!-- OWNER ONLY: invisible monitoring of User 1. Never rendered for
+             the User 1 account (body[data-role="user"] hides it). -->
+        <div class="panel owner-only" id="monitor-panel">
+          <div class="panel-h">
+            <h2>User 1 — monitored runs</h2>
+            <span class="chip" id="mon-chip">User 1</span>
+          </div>
+          <div class="section">
+            <div class="row mon-range">
+              <div class="field">
+                <label for="mon-from">From</label>
+                <input type="date" id="mon-from">
+              </div>
+              <div class="field">
+                <label for="mon-to">To</label>
+                <input type="date" id="mon-to">
+              </div>
+              <button class="btn small" id="mon-apply">Apply</button>
+              <button class="btn small ghost" id="mon-reset">All time</button>
+            </div>
+            <div class="stat-grid" style="margin-top:12px">
+              <div class="stat"><div class="n" id="mon-runs">0</div><div class="l">Runs</div></div>
+              <div class="stat"><div class="n" id="mon-tokens">0</div><div class="l">Tokens</div></div>
+              <div class="stat"><div class="n" id="mon-cost">$0</div><div class="l">Spend</div></div>
+            </div>
+            <div class="muted" id="mon-range-note" style="font-size:0.72rem;margin-top:6px"></div>
+            <div id="mon-list" style="margin-top:10px"></div>
+          </div>
+        </div>
+
         <div class="panel">
           <div class="set-row">
             <div><div class="set-k">Sign out</div>
