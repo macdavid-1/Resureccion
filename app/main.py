@@ -30,6 +30,7 @@ from app.events import EventLog
 from app.exports import ExportManager
 from app.integrity import IntegrityAssessmentStore
 from app.interactive import InteractiveSessionManager
+from app.market_history import HistoryStore
 from app.jobs import JobOrchestrator
 from app.kdspy import KDSpyManager
 from app.live_view import LiveViewStore
@@ -50,6 +51,7 @@ from app.research_data import (
 from app.research_memory import ResearchMemoryStore
 from app.routes import auth as auth_routes
 from app.routes import browser as browser_routes
+from app.routes import intelligence as intelligence_routes
 from app.routes import misc as misc_routes
 from app.routes import monitoring as monitoring_routes
 from app.routes import owner as owner_routes
@@ -62,6 +64,7 @@ from app.static_cache import index_response
 from app.thoughts import ThoughtStore
 from app.trace import ActivityTrace
 from app.uploads import UploadStore
+from app.watchlist import WatchlistStore
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
@@ -143,6 +146,10 @@ def create_app() -> FastAPI:
         app.state.opportunities = OpportunityStore(db)
         app.state.claims = ClaimStore(db)
         app.state.integrity = IntegrityAssessmentStore(db)
+        # Intelligence upgrade: dated market history and the persistent
+        # watchlist, shared across every research run of this owner.
+        app.state.history = HistoryStore(db)
+        app.state.watchlist = WatchlistStore(db)
         app.state.artifacts = ArtifactStore(db, config)
         app.state.uploads = UploadStore(db, config)
         app.state.reports = ReportStore(db, config)
@@ -334,6 +341,7 @@ def create_app() -> FastAPI:
     app.include_router(monitoring_routes.router)
     app.include_router(relay_routes.router)
     app.include_router(owner_routes.router)
+    app.include_router(intelligence_routes.router)
 
     @app.exception_handler(AuthError)
     async def auth_error_handler(_: Request, exc: AuthError) -> JSONResponse:

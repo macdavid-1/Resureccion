@@ -154,6 +154,9 @@ async def test_the_discovery_prepass_measures_categories_and_never_keywords(
             )
 
     monkeypatch.setattr(rr, "CategoryCensus", _Census)
+    # This test exercises the deterministic census path; the AI-directed walk
+    # has its own tests in tests/test_intelligence_upgrade.py.
+    config.discovery_ai_enabled = False
     _seed_session_row(db)
     runner = make_runner(db, config, ScriptedModel(PHASE_OUTPUTS))
     runner.agent.initialize("s1")

@@ -391,12 +391,19 @@ async def test_vision_screenshot_attached_to_every_research_call(db, config, ses
             # Post-research report-writing calls (analyst narrative,
             # finalist playbooks) are not research calls: they run after
             # every phase, from measured data, and never receive the screen.
+            from app.agents import CRITIC_PROMPT_PREFIX
+            from app.ai_discovery import CHOOSER_PROMPT_PREFIX
             from app.finalist_playbook import PLAYBOOK_PROMPT_PREFIX
 
             if not user.startswith((
                 "SESSION DATA (verified",
                 PLAYBOOK_PROMPT_PREFIX,
                 "RESEARCH DOSSIER",  # post-research report writing
+                # Auxiliary roles: the discovery chooser directs the walk and
+                # the independent critic reviews the record; neither is a
+                # browser research iteration with a screen of its own.
+                CHOOSER_PROMPT_PREFIX,
+                CRITIC_PROMPT_PREFIX,
             )):
                 self.shots.append(k.get("screenshot_png"))
             return await super().call(session_id, system=system, user=user, **k)

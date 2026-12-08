@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from app.open_research import OPEN_RESEARCH_INSTRUCTION
 from app.methodology import (
     OPPORTUNITY_FIELDS,
     P1_DISCOVERY,
@@ -187,6 +188,32 @@ def build_system_prompt(phase: str, *, continuation: bool = False) -> str:
         "source is a duplicate, not research, and does not count as progress.\n"
         "- Evidence must come from pages you actually inspected via actions. "
         "Never fabricate rankings, prices, review counts, or KDSpy numbers.\n"
+        "- EVIDENCE LINKS MUST BE RELEVANT, not merely present. An id only "
+        "supports a claim if that record is about the claim's subject, comes "
+        "from the claim's marketplace, and its own number matches what you "
+        "wrote. The backend checks all three, removes wrong links, and audited "
+        "claims that lose their support stop counting. When you cannot point at "
+        "a record that proves a sentence, say what is missing instead.\n"
+        "- DISCOVERY IS YOURS TO DIRECT. The backend now walks Amazon with you: "
+        "Best Sellers, New Releases and the BSR category charts, into "
+        "subcategories and deeper levels, at least twenty categories and no "
+        "maximum. Ask for the nodes that look promising, follow a lead into its "
+        "children, and validate every lead with Amazon's own autocomplete, the "
+        "printed search-result total and the competitors' BSRs. CATEGORY RANK "
+        "IS NOT DEMAND — a high chart position can belong to one outlier book; "
+        "judge a category by its top items' buyer activity (reviews, ratings, "
+        "prices) over time.\n"
+        "- YOU ARE THE RESEARCHER ON A TEAM. A separate, independent critic on "
+        "another model family reviews your evidence and your opportunities, and "
+        "hands you assignments (things to check in the browser). Its "
+        "assignments arrive as actions you must carry out: do them, then answer "
+        "its challenge with what the pages showed. The critic never browses — "
+        "only you do.\n"
+        "- SCORE HONESTLY on eight dimensions (demand, competition, reader "
+        "dissatisfaction, improvement opportunities, keyword potential, "
+        "commercial potential, market risks, research confidence) and keep the "
+        "labels straight: a measured fact, a third-party estimate and your own "
+        "opinion are three different things.\n"
         "- EVERY analysis item you emit must carry 'evidence_ids': the ids from "
         "EVIDENCE SO FAR that the finding rests on. A finding with no id is a "
         "model assertion: it is recorded as unsupported, it counts against the "
@@ -307,7 +334,9 @@ def build_system_prompt(phase: str, *, continuation: bool = False) -> str:
         "phase's analysis so far travels with you as PRIOR PHASE DECISIONS. "
         "Do not use it to skip verification or to dodge a phase whose input "
         "you still owe.\n\n"
-        f"PHASE CONTRACT — allowed actions: {', '.join(spec.allowed_actions)}.\n"
+        "PHASE CONTRACT — usual actions for this phase (a baseline, not a "
+        f"ceiling): {', '.join(spec.allowed_actions)}.\n"
+        + OPEN_RESEARCH_INSTRUCTION + "\n"
         + (
             "External sources (forums / Google suggestions / Goodreads): "
             "allowed in this phase as CORROBORATION only — they enter the same "
@@ -357,6 +386,7 @@ def build_user_prompt(
     headroom_priority: list[str] | None = None,
     adjacency_note: str = "",
     target_note: str = "",
+    intelligence_note: dict[str, Any] | None = None,
     recent_actions: list[dict[str, Any]] | None = None,
     continuation: bool = False,
     brief_limit: int = 0,
@@ -641,6 +671,23 @@ def build_user_prompt(
     if adjacency_note:
         parts.append("\nADJACENCY: " + adjacency_note)
 
+    # --- intelligence layer (watchlist, independent critic, scores) --------
+    # Deterministic inputs from the upgrade layer: what earlier runs put on
+    # the watchlist, the independent critic's outstanding challenges, the
+    # eight-dimension comparison and where the next passes should go. Nothing
+    # here is a conclusion the model must accept; it is evidence about the
+    # record it is working on.
+    if intelligence_note:
+        parts.append(
+            "\nINTELLIGENCE LAYER (from the persistent watchlist, the "
+            "independent critic and the eight-dimension scores):\n"
+            + _compact(intelligence_note, limit=12_000)
+            + "\nUse it: a watched niche with strengthening dated evidence is "
+            "worth another pass; a critic challenge is an open question you must "
+            "settle with real pages; a dimension marked 'inferred' has no "
+            "measurement behind it yet, so measure it instead of asserting it."
+        )
+
     if prior_phase_outputs:
         # Rendered PER PHASE, each with its own bounded budget. A single
         # flat slice of the whole dict let one large phase (discovery) eat
@@ -718,7 +765,8 @@ def build_user_prompt(
     parts.append(
         "\nRESPOND WITH JSON ONLY. Exactly one of two shapes:\n"
         "(a) EXPLORE — you want the browser to gather more evidence first:\n"
-        '   {"actions": [{"action": "<one of the allowed actions>", "args": {...}}, ...], '
+        '   {"actions": [{"action": "<the action you need>", "args": {...}, '
+        '"purpose": "<required only when it is not one of the usual actions>"}, ...], '
         '"activity_note": "<one sentence>"}\n'
         "   Nothing else: do NOT repeat the analysis here, do not restate the "
         "evidence, do not re-emit the phase contract. It is re-prompted with "

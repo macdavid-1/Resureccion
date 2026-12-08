@@ -259,6 +259,8 @@ async def test_runner_injects_owner_message_without_interruption(db, config, sid
     # Post-research report-writing prompts (analyst narrative, finalist
     # playbooks) are not research prompts and never carry guidance — scope
     # the assertion to the phase calls.
+    from app.agents import CRITIC_PROMPT_PREFIX
+    from app.ai_discovery import CHOOSER_PROMPT_PREFIX
     from app.finalist_playbook import PLAYBOOK_PROMPT_PREFIX
 
     after = [
@@ -267,6 +269,10 @@ async def test_runner_injects_owner_message_without_interruption(db, config, sid
             "SESSION DATA (verified",
             PLAYBOOK_PROMPT_PREFIX,
             "RESEARCH DOSSIER",  # post-research report writing
+            # Auxiliary roles (discovery chooser, independent critic) are not
+            # research iterations and carry no owner guidance.
+            CHOOSER_PROMPT_PREFIX,
+            CRITIC_PROMPT_PREFIX,
         ))
     ]
     assert after, "runner kept iterating after the message arrived"

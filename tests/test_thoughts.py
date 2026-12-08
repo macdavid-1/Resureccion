@@ -236,9 +236,14 @@ class TestRunnerWiring:
                 self.labels.append(k.get("label"))
                 tid = self.thoughts.begin(session_id, label=k.get("label") or "Thinking")
                 self.thoughts.append(tid, "reasoning as it streams")
-                reply = await super().call(session_id, system=system, user=user, **k)
+                # Like the real client (which finishes in a finally): a call
+                # that fails — e.g. the critic's auxiliary prompt, which this
+                # double does not script — must never leave a row streaming.
+                try:
+                    reply = await super().call(session_id, system=system, user=user, **k)
+                finally:
+                    self.thoughts.finish(tid, status=STATUS_DONE)
                 reply.content["activity_note"] = "Opening competitor pages to read reviews"
-                self.thoughts.finish(tid, status=STATUS_DONE)
                 reply.thought_id = tid
                 return reply
 
@@ -248,10 +253,27 @@ class TestRunnerWiring:
         await runner.run(sid)
 
         assert model.labels, "no model call ever asked for a thought label"
-        assert all(isinstance(x, str) and "step" in x for x in model.labels)
+        # Research iterations use the per-step label; the two auxiliary roles
+        # (discovery chooser, independent critic) get their own explicit label.
+        auxiliary = {"Discovery: choosing the next categories", "Independent critic review"}
+        assert all(
+            isinstance(x, str) and ("step" in x or x in auxiliary) for x in model.labels
+        )
         rows = store.recent(sid, limit=200)
         assert rows, "no thoughts were persisted for the run"
         # Every thought the run opened is closed (never left "streaming").
         assert all(r["status"] != STATUS_STREAMING for r in rows)
-        # The summary upgrade landed: the runner replaced the phase label.
-        assert all(r["label"] == "Opening competitor pages to read reviews" for r in rows)
+        # The summary upgrade landed: the runner replaced the phase label of
+        # every RESEARCH iteration. The auxiliary roles (discovery chooser,
+        # independent critic) keep their own label — they are not browser
+        # steps, so an activity note about competitor pages would be wrong.
+        research_rows = [
+            r for r in rows
+            if r["label"] not in auxiliary
+            and not str(r["label"]).startswith(("Discovery:", "Independent critic"))
+        ]
+        assert research_rows
+        assert all(
+            r["label"] == "Opening competitor pages to read reviews"
+            for r in research_rows
+        )

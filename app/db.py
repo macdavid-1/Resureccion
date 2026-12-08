@@ -19,7 +19,7 @@ from pathlib import Path
 
 from app.config import Config, get_config
 
-_SCHEMA_VERSION = 11
+_SCHEMA_VERSION = 12
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -537,6 +537,87 @@ CREATE TABLE IF NOT EXISTS mini_session_steps (
     meta TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_mini_steps ON mini_session_steps(mini_id, id);
+
+-- Historical intelligence: dated observations of competitor BSR, reviews,
+-- prices, keyword totals and category barriers. One row per subject/metric/
+-- day/source, so re-reading a page updates that day instead of duplicating it,
+-- and a vendor estimate never shares a series with a measured capture.
+CREATE TABLE IF NOT EXISTS market_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject_kind TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    marketplace TEXT NOT NULL DEFAULT '',
+    metric TEXT NOT NULL,
+    value REAL NOT NULL,
+    observed_on TEXT NOT NULL,
+    captured_at TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
+    evidence_id TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'measured',
+    UNIQUE (subject_kind, subject, marketplace, metric, observed_on, source)
+);
+CREATE INDEX IF NOT EXISTS idx_history_subject
+    ON market_history(subject_kind, subject, observed_on);
+
+-- The persistent watchlist: promising-but-unproven niches revisited across
+-- research sessions until dated evidence promotes or discards them.
+CREATE TABLE IF NOT EXISTS watchlist (
+    id TEXT PRIMARY KEY,
+    niche TEXT NOT NULL,
+    marketplace TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'watching',
+    origin_session_id TEXT NOT NULL DEFAULT '',
+    added_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_reviewed_at TEXT,
+    next_review_at TEXT,
+    review_count INTEGER NOT NULL DEFAULT 0,
+    strength REAL NOT NULL DEFAULT 0.0,
+    meta TEXT NOT NULL DEFAULT '{}',
+    UNIQUE (niche, marketplace)
+);
+CREATE INDEX IF NOT EXISTS idx_watchlist_status ON watchlist(status, updated_at);
+
+CREATE TABLE IF NOT EXISTS watchlist_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    watchlist_id TEXT NOT NULL REFERENCES watchlist(id),
+    session_id TEXT NOT NULL DEFAULT '',
+    reviewed_at TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    signals TEXT NOT NULL DEFAULT '[]',
+    metrics TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_watchlist_reviews ON watchlist_reviews(watchlist_id, id);
+
+-- The independent critic's reviews: what it challenged, what it tried to
+-- disprove, and the assignments it issued for the researcher to carry out.
+CREATE TABLE IF NOT EXISTS critic_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    review TEXT NOT NULL DEFAULT '{}',
+    assignments TEXT NOT NULL DEFAULT '[]',
+    executed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_critic_session ON critic_reviews(session_id, id);
+
+-- Eight-dimension scores, one row per candidate per session (re-scoring a
+-- candidate updates its row instead of stacking duplicates).
+CREATE TABLE IF NOT EXISTS opportunity_scores (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    candidate_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    composite REAL,
+    measured_share REAL NOT NULL DEFAULT 0.0,
+    verdict TEXT NOT NULL DEFAULT 'unscored',
+    dimensions TEXT NOT NULL DEFAULT '{}',
+    UNIQUE (session_id, candidate_id)
+);
+CREATE INDEX IF NOT EXISTS idx_scores_session ON opportunity_scores(session_id, composite);
 """
 
 

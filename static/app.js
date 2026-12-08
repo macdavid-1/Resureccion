@@ -217,6 +217,9 @@
     // Same for the chain of thought: terminal sessions never open the SSE
     // stream, so the summaries must come from the store either way.
     void loadThoughts(id);
+    // The intelligence layer: evidence audit, scores, critic, history,
+    // watchlist. Durable state, so it renders for finished runs too.
+    void loadIntelligence(id);
     // Research that is actually moving shows its browser frames immediately.
     setLiveView(["running", "queued", "paused", "interrupted"].includes(session.status));
     try {
@@ -227,6 +230,105 @@
       renderCandidates(cands.candidates);
       renderOpportunities(opps.opportunities);
     } catch (e) { toast(e.message); }
+  }
+
+  // ---------- intelligence panel: evidence, scores, critic, history ----------
+  // Everything here is durable state written by the intelligence layer, so a
+  // finished run shows the same record a live one does.
+  async function loadIntelligence(id) {
+    const el = $("#ws-intel");
+    if (!el) return;
+    try {
+      const data = await api(`/api/sessions/${id}/intelligence`);
+      renderIntelligence(data);
+    } catch (e) {
+      el.innerHTML = `<p class="muted" style="font-size:0.82rem">${esc(e.message)}</p>`;
+    }
+  }
+
+  function intelBasis(basis) {
+    const b = String(basis || "inferred");
+    const label = b === "measured" ? "measured" : b === "estimate" ? "estimate" : "inferred";
+    return `<span class="chip" title="${esc(b === "measured" ? "derived from a page capture" : b === "estimate" ? "a third-party estimate, not an observation" : "a judgement with no measurement behind it")}">${esc(label)}</span>`;
+  }
+
+  function renderIntelligence(d) {
+    const el = $("#ws-intel");
+    if (!el) return;
+    const c = d.confidence || {};
+    const parts = [];
+
+    parts.push(`<div class="set-d" style="font-size:0.8rem">`
+      + `${c.evidence_audits_passed || 0}/${c.evidence_audits || 0} evidence audit(s) passed`
+      + ` · avg score ${c.average_composite == null ? "—" : Number(c.average_composite).toFixed(2)}`
+      + ` · ${c.average_measured_share == null ? "—" : Math.round(c.average_measured_share * 100) + "%"} measured`
+      + ` · ${c.critic_challenges || 0} critic challenge(s)`
+      + ` · ${c.dated_movements || 0} dated movement(s)`
+      + ` · ${c.watchlist_reviews || 0} watchlist review(s)</div>`);
+
+    const scores = d.scores || [];
+    if (scores.length) {
+      parts.push(`<h3 style="margin:12px 0 6px;font-size:0.9rem">Opportunity comparison</h3>`);
+      for (const s of scores.slice(0, 8)) {
+        const dims = Object.values(s.dimensions || {})
+          .filter((x) => x && x.score != null)
+          .map((x) => `${esc(x.label || x.name)} ${Number(x.score).toFixed(2)} ${intelBasis(x.basis)}`)
+          .join(" · ");
+        parts.push(`<div class="set-d" style="margin-bottom:6px">`
+          + `<strong>${esc(s.niche || s.candidate_id)}</strong> — ${esc(s.verdict || "unscored")}`
+          + ` (${s.composite == null ? "—" : Number(s.composite).toFixed(2)}, ${Math.round((s.measured_share || 0) * 100)}% measured)`
+          + `<div class="muted" style="font-size:0.76rem">${dims || "not yet measured"}</div></div>`);
+      }
+    }
+
+    const critic = d.critic || null;
+    if (critic) {
+      parts.push(`<h3 style="margin:12px 0 6px;font-size:0.9rem">Independent critic <span class="muted mono" style="font-size:0.72rem">${esc(critic.model || "")}</span></h3>`);
+      if (critic.summary) parts.push(`<div class="set-d" style="font-size:0.82rem">${esc(critic.summary)}</div>`);
+      const rows = [];
+      for (const ch of (critic.challenges || []).slice(0, 5)) rows.push(`challenge: ${esc(ch)}`);
+      for (const w of (critic.weaknesses || []).slice(0, 5)) rows.push(`weakness: ${esc(w)}`);
+      for (const v of (critic.verdicts || []).slice(0, 6)) rows.push(`${esc(v.niche)} — ${esc(v.verdict)}${v.fatal ? " (sent back)" : ""}: ${esc(v.reason || "")}`);
+      for (const a of (critic.assignments || []).slice(0, 6)) rows.push(`assigned: ${esc(a.action)} — ${esc(a.why || "")}`);
+      if (rows.length) parts.push(`<ul class="muted" style="font-size:0.78rem;margin:4px 0 0 16px">${rows.map((r) => `<li>${r}</li>`).join("")}</ul>`);
+    }
+
+    const audits = d.evidence_audit || [];
+    if (audits.length) {
+      parts.push(`<h3 style="margin:12px 0 6px;font-size:0.9rem">Evidence integrity</h3>`);
+      for (const a of audits.slice(0, 6)) {
+        parts.push(`<div class="set-d" style="font-size:0.78rem">${a.outcome === "pass" ? "✔" : "✘"} ${esc(a.reason || a.outcome)}</div>`);
+      }
+    }
+
+    const moves = d.movements || [];
+    if (moves.length) {
+      parts.push(`<h3 style="margin:12px 0 6px;font-size:0.9rem">Market movement over time</h3>`);
+      for (const m of moves.slice(0, 8)) {
+        parts.push(`<div class="set-d" style="font-size:0.78rem">${esc(m.niche || m.subject)} · ${esc(String(m.metric || "").replace(/_/g, " "))}: `
+          + `${m.previous} → ${m.latest} ${m.pct == null ? "" : `(${m.pct > 0 ? "+" : ""}${m.pct}%, ${m.direction})`} `
+          + `<span class="muted">${esc(m.previous_on || "")} → ${esc(m.latest_on || "")}${m.source === "estimate" ? " · estimate" : ""}</span></div>`);
+      }
+    }
+
+    const act = (d.watchlist && d.watchlist.activity) || [];
+    if (act.length) {
+      parts.push(`<h3 style="margin:12px 0 6px;font-size:0.9rem">Watchlist activity</h3>`);
+      for (const w of act.slice(0, 8)) {
+        parts.push(`<div class="set-d" style="font-size:0.78rem">${esc(w.niche)} — ${esc(w.verdict)} ${(w.signals || []).map((s) => esc(s)).join("; ")}</div>`);
+      }
+    }
+
+    const inv = d.investigation || {};
+    if ((inv.directives || []).length) {
+      parts.push(`<h3 style="margin:12px 0 6px;font-size:0.9rem">Where more research goes</h3>`);
+      parts.push(`<ul class="muted" style="font-size:0.78rem;margin:4px 0 0 16px">${inv.directives.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`);
+    }
+
+    if (parts.length === 1) {
+      parts.push(`<p class="muted" style="font-size:0.82rem">Nothing measured yet — the audit, scores and critic appear once verification runs.</p>`);
+    }
+    el.innerHTML = parts.join("");
   }
 
   function updateWsHead(s) {
@@ -2805,6 +2907,9 @@
   function bindTabbar() {
     $$("#tabbar button").forEach((b) => b.addEventListener("click", () => setView(b.dataset.view)));
     $("#lv-toggle").addEventListener("click", toggleLiveView);
+    $("#intel-refresh").addEventListener("click", () => {
+      if (state.liveSessionId) void loadIntelligence(state.liveSessionId);
+    });
     $("#tb-record").addEventListener("click", toggleRecording);
     rbBind();
     bindKdspyUpload();

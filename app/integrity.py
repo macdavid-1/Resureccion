@@ -30,6 +30,13 @@ KIND_QUALITY_GATE = "quality_gate"
 KIND_KDP_RISK = "kdp_risk"
 KIND_KEYWORD_INTEGRITY = "keyword_integrity"
 KIND_REPORT_VALIDATION = "report_validation"
+# A claim's cited evidence was checked for relevance, marketplace and claim
+# accuracy (app.evidence_integrity). An evidence id alone never qualifies a
+# claim as supported.
+KIND_EVIDENCE_AUDIT = "evidence_audit"
+# The independent critic's challenge of a candidate's evidence and the
+# opportunity built on it (app.agents).
+KIND_CRITIC = "critic"
 # A dossier the model synthesized but the pipeline could not attach to a
 # verified candidate. Recorded so the report can ACCOUNT for an empty
 # opportunity portfolio instead of leaving the owner with a silent blank.
@@ -37,7 +44,7 @@ KIND_SYNTHESIS = "synthesis"
 ASSESSMENT_KINDS = (
     KIND_FILTER, KIND_VERIFICATION, KIND_QUALITY_GATE,
     KIND_KDP_RISK, KIND_KEYWORD_INTEGRITY, KIND_REPORT_VALIDATION,
-    KIND_SYNTHESIS,
+    KIND_EVIDENCE_AUDIT, KIND_CRITIC, KIND_SYNTHESIS,
 )
 
 

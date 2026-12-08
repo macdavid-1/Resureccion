@@ -306,7 +306,7 @@ def test_chat_messages_table_is_versioned(db):
     assert {"id", "session_id", "report_id", "title", "created_at", "updated_at"} <= chat_cols
     with db.read() as conn:
         version = conn.execute("SELECT version FROM schema_version").fetchone()["version"]
-    assert version == 11
+    assert version >= 12  # v12 adds history + watchlist + critic + scores
 
 
 def test_report_markdown_is_json_serialisable_with_chat_meta(chat_setup):

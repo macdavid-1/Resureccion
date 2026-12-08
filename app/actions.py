@@ -42,6 +42,14 @@ from app.evidence_capture import (
     book_scout_present,
 )
 from app.frontier import ALIAS, SUGGEST_JS, mid_for
+from app.open_research import (
+    CAPABILITY_AMAZON_SEARCH,
+    PAGE_EXTRACT_JS,
+    SERP_EXTRACT_JS,
+    OpenPlanError,
+    plan_for,
+    web_search_url,
+)
 from app.marketplace import (
     AMAZON_MARKETPLACES,
     Marketplace,
@@ -343,11 +351,31 @@ class ActionExecutor:
         action: str,
         args: dict[str, Any],
     ) -> ActionResult:
-        handler = getattr(self, f"_do_{action}", None)
-        if handler is None or not action.replace("_", "").isalnum():
-            raise ActionError(f"unknown or disallowed action {action!r}")
+        name = str(action or "").strip()
+        # Names are plain identifiers: no dotted paths, no dunders outside
+        # the documented `_do_<verb>` dispatch.
+        if not name or not name.replace("_", "").replace("-", "").isalnum():
+            raise ActionError(f"invalid action name {action!r}")
+        handler = getattr(self, f"_do_{name}", None) if name.isidentifier() else None
+        # The documented verbs are a BASELINE, not a ceiling: a verb the model
+        # invents is routed to open research (read a public page / search) as
+        # long as it actually asks for a url or a query. Anything else keeps
+        # the old, explicit failure.
+        open_ended = handler is None
+        if open_ended:
+            if not getattr(self.config, "open_research_enabled", True):
+                raise ActionError(f"unknown or disallowed action {name!r}")
+            try:
+                plan_for(name, dict(args or {}))
+            except OpenPlanError as exc:
+                raise ActionError(str(exc)) from None
         try:
-            result = await handler(session_id, args)
+            if open_ended:
+                result = await self._do_research(
+                    session_id, dict(args or {}), action_name=name
+                )
+            else:
+                result = await handler(session_id, args)
         except AuthPauseRequired:
             raise
         except (BrowserManagerError, EvidenceCaptureError, ActionError) as exc:
@@ -965,6 +993,118 @@ class ActionExecutor:
             url=f"https://www.goodreads.com/search?q={quote_plus(query)}",
             js=_GOODREADS_JS, query=query, source="goodreads",
         )
+
+    # ----------------------------------------------------- open research
+    async def _do_research(
+        self,
+        session_id: str,
+        args: dict[str, Any],
+        *,
+        action_name: str = "research",
+    ) -> ActionResult:
+        """A research operation the model invented (see app.open_research).
+
+        Read-only by construction: navigate + extract, or a search. The URL
+        policy (public http/https, no credentials, no account/checkout/console
+        surfaces, no local network) is enforced in plan_for(); the extracted
+        content lands in the same evidence table, redacted, so it flows through
+        claims -> filters -> verification untouched.
+        """
+        plan = plan_for(action_name, args)
+        max_chars = int(getattr(self.config, "open_research_max_chars", 12000) or 12000)
+        if plan.capability == CAPABILITY_AMAZON_SEARCH:
+            forwarded = {"query": plan.query}
+            if plan.department:
+                forwarded["department"] = plan.department
+            for key in ("marketplace", "domain", "asin"):
+                if args.get(key):
+                    forwarded[key] = args[key]
+            return await self._do_search_marketplace(session_id, forwarded)
+
+        search = plan.capability != "open_page"
+        target = web_search_url(plan.query) if search else plan.url
+        page = await self.browser.new_page()
+        try:
+            try:
+                page = await self.browser.navigate(page, target)
+            except Exception as exc:
+                return ActionResult(
+                    action=action_name, ok=False, marketplace="",
+                    url=scrub_url(target), evidence_ids=[],
+                    summary=f"could not open {target}", error=str(exc)[:200],
+                )
+            try:
+                if search:
+                    data: Any = await page.evaluate(SERP_EXTRACT_JS)
+                else:
+                    data = await page.evaluate(PAGE_EXTRACT_JS, max_chars)
+            except Exception as exc:
+                return ActionResult(
+                    action=action_name, ok=False, marketplace="",
+                    url=scrub_url(target), evidence_ids=[],
+                    summary="open research extraction failed", error=str(exc)[:200],
+                )
+            payload: dict[str, Any] = {
+                "source": "open_web_search" if search else "open_page",
+                "action": action_name,
+                "capability": plan.capability,
+                "purpose": plan.purpose,
+                "open_research": True,
+                "url": scrub_url(target),
+            }
+            if search:
+                results = [r for r in (data or []) if isinstance(r, dict)]
+                payload["query"] = plan.query
+                payload["results"] = results
+                payload["result_count"] = len(results)
+                ok = bool(results)
+                title = f"open search: {plan.query}"
+                summary = (
+                    f"open web search: {len(results)} result(s) for {plan.query!r}"
+                    if ok else
+                    f"open web search returned nothing for {plan.query!r} — record "
+                    "that the source is unavailable and continue"
+                )
+            else:
+                data = data if isinstance(data, dict) else {}
+                title = str(data.get("title") or "").strip() or plan.url
+                for key in (
+                    "title", "description", "headings", "text", "links",
+                    "tables", "numbers",
+                ):
+                    if data.get(key):
+                        payload[key] = data[key]
+                ok = bool(
+                    data.get("text") or data.get("headings") or data.get("links")
+                    or data.get("tables")
+                )
+                summary = (
+                    f"read open page: {title[:100]}"
+                    if ok else
+                    f"opened {target} but nothing readable was extracted — record "
+                    "that the source is empty and continue"
+                )
+            evidence_ids: list[str] = []
+            if ok:
+                rec = self.collector.evidence_store.create(
+                    session_id=session_id,
+                    marketplace="",
+                    kind="page_state",
+                    url=scrub_url(target),
+                    title=f"open research: {title}"[:300],
+                    data=redact(payload),
+                )
+                evidence_ids = [rec.id]
+            return ActionResult(
+                action=action_name, ok=ok, marketplace="",
+                url=scrub_url(target), evidence_ids=evidence_ids,
+                summary=summary, error=None if ok else "empty_extraction",
+            )
+        finally:
+            try:
+                await self.browser.close_page(page)
+            except Exception:
+                pass
 
     async def _do_capture_evidence(self, session_id: str, args: dict[str, Any]) -> ActionResult:
         page = await self.browser.new_page()

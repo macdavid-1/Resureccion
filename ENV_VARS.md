@@ -167,6 +167,42 @@ may fire them are fixed in `app/methodology.py`. In Phase 1 they are gated to
 autonomous runs, from the second iteration onward, and only once Amazon-side
 evidence exists.
 
+## Intelligence upgrade (Stage 6)
+
+AI-directed discovery, dated historical intelligence, evidence auditing, the
+independent critic, eight-dimension scoring, adaptive investigation and the
+persistent watchlist. All of it is additive: it feeds the model measured
+context and records what it decided, and it can never override a filter, a
+quality gate or the verification engine.
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `DISCOVERY_AI_ENABLED` | no | `true` | AI-directed exploration of Amazon's store structure: Best Sellers, New Releases and BSR category charts, into subcategories and deeper levels, with the model choosing the next node from the real frontier |
+| `DISCOVERY_MIN_CATEGORIES` | no | `20` | Categories that must actually be measured before the walk may finish (a floor, not a target) |
+| `DISCOVERY_MAX_CATEGORIES` | no | `0` | Optional ceiling on measured categories. `0` = no maximum: the walk ends when the frontier or the time budget does |
+| `DISCOVERY_MAX_DEPTH` | no | `4` | Subcategory depth the walk may reach (1 = the chart pages only) |
+| `DISCOVERY_ITEMS_PER_CATEGORY` | no | `20` | Chart items captured per node (rank, price, rating, reviews) |
+| `DISCOVERY_MAX_MARKETPLACES` | no | `1` | Marketplaces explored — keep `1` on a 2-core box |
+| `DISCOVERY_TIME_BUDGET_SECONDS` | no | `1800` | Wall-clock cap for the whole exploration |
+| `DISCOVERY_MAX_AI_PROMPTS` | no | `10` | Model calls that direct the walk (`0` = deterministic breadth-first only) |
+| `EVIDENCE_AUDIT_ENABLED` | no | `true` | Audit every claim's cited evidence for relevance, marketplace and claim accuracy before verification reads it; wrong links are removed and the claim drops to unsupported |
+| `CRITIC_ENABLED` | no | `true` | Independent critic that challenges the evidence, proposes alternative explanations and tries to disprove promising opportunities. It never browses: its assignments are executed by the researcher's audited action executor |
+| `CRITIC_MODEL_NAME` | no | `deepseek-ai/DeepSeek-V4-Flash` | Model family for the critic, deliberately different from the research model. Set it to the provider's exact id |
+| `CRITIC_REASONING_EFFORT` | no | `medium` | `low` / `medium` / `high` for the critic's calls |
+| `CRITIC_MAX_TOKENS` | no | `3000` | Completion budget for one critic review |
+| `CRITIC_ASSIGNMENT_LIMIT` | no | `0` (no ceiling) | Optional budget on the browser assignments the critic may issue per review. `0` lets the critic decide how many checks it needs (each is executed once, through the normal executor, and only for verbs the researcher may run) |
+| `SCORING_ENABLED` | no | `true` | Eight-dimension scoring (demand, competition, reader dissatisfaction, improvement, keywords, commercial, risk, research confidence) with measured/estimate/inferred labels |
+| `INVESTIGATION_CAPACITY` | no | `6` | Extra research slots allocated per plan to the strongest candidates that still have unresolved questions |
+| `INVESTIGATION_MAX_TARGETS` | no | `8` | Candidates the investigation plan ranks per pass |
+| `HISTORY_ENABLED` | no | `true` | Dated observations of competitor BSR/reviews/prices, keyword totals and category barriers, one row per subject/metric/day/source (no duplicates, estimates in their own series) |
+| `HISTORY_COMPARE_DAYS` | no | `120` | Window used when comparing the latest movement against the previous observation |
+| `WATCHLIST_ENABLED` | no | `true` | Persistent watchlist for promising-but-unproven niches, revisited across runs and promoted or discarded on dated evidence |
+| `WATCHLIST_REVISIT_DAYS` | no | `14` | When a watching entry becomes due for another review |
+| `WATCHLIST_MAX_DIGEST` | no | `12` | Watchlist rows handed to the model in a prompt |
+| `OPEN_RESEARCH_ENABLED` | no | `true` | The documented verbs and the per-phase action lists are a **baseline, not a ceiling**: the model may name any research operation it needs (`{"action": "research", "purpose": "…", "args": {"url": …}}`, or any verb carrying a url/query) and the executor will read the public page or run the open-web search. Read-only, URL-policy checked, and its output lands in the same evidence table |
+| `OPEN_RESEARCH_MAX_CHARS` | no | `12000` | Readable text captured from an open page (headings, links, tables and numbers are captured alongside) |
+| `MAX_ACTIONS_PER_REPLY` | no | `0` (no ceiling) | Optional per-iteration action ceiling. `0` lets the researcher take as many moves in one reply as the work needs; anything outside the phase's usual list must carry a `purpose` to run at all |
+
 ## Browser infrastructure (Stage 2)
 
 | Variable | Required | Default | Purpose |

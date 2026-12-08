@@ -207,6 +207,67 @@ class Config:
         self.memory_fresh_days = max(1, _int_env("MEMORY_FRESH_DAYS", 7))
         self.memory_max_digest = max(0, _int_env("MEMORY_MAX_DIGEST", 40))
 
+        # --- intelligence upgrade -------------------------------------------
+        # AI-directed discovery (app.ai_discovery): the model chooses which
+        # Amazon node to open next from the frontier it actually found, deeper
+        # than one level. The minimum is a floor; there is NO maximum by
+        # default (0) — the walk ends when the frontier or the time budget does.
+        self.discovery_ai_enabled = _flag("DISCOVERY_AI_ENABLED", True)
+        self.discovery_min_categories = max(
+            1, _int_env("DISCOVERY_MIN_CATEGORIES", 20)
+        )
+        self.discovery_max_categories = max(0, _int_env("DISCOVERY_MAX_CATEGORIES", 0))
+        self.discovery_max_depth = max(1, _int_env("DISCOVERY_MAX_DEPTH", 4))
+        self.discovery_items_per_category = max(
+            1, _int_env("DISCOVERY_ITEMS_PER_CATEGORY", 20)
+        )
+        self.discovery_max_marketplaces = max(
+            1, _int_env("DISCOVERY_MAX_MARKETPLACES", 1)
+        )
+        self.discovery_time_budget_seconds = max(
+            60, _int_env("DISCOVERY_TIME_BUDGET_SECONDS", 1800)
+        )
+        # Model chooser calls per walk: direction, not a gate (0 = deterministic
+        # breadth-first only).
+        self.discovery_max_ai_prompts = max(0, _int_env("DISCOVERY_MAX_AI_PROMPTS", 10))
+        # Historical intelligence: dated competitor/keyword/category series.
+        self.history_enabled = _flag("HISTORY_ENABLED", True)
+        self.history_compare_days = max(1, _int_env("HISTORY_COMPARE_DAYS", 120))
+        # Persistent watchlist for promising-but-unproven niches.
+        self.watchlist_enabled = _flag("WATCHLIST_ENABLED", True)
+        self.watchlist_revisit_days = max(1, _int_env("WATCHLIST_REVISIT_DAYS", 14))
+        self.watchlist_max_digest = max(0, _int_env("WATCHLIST_MAX_DIGEST", 12))
+        # Evidence integrity: every claim's cited evidence is checked for
+        # relevance, marketplace and claim accuracy before verification.
+        self.evidence_audit_enabled = _flag("EVIDENCE_AUDIT_ENABLED", True)
+        # Independent critic on a DIFFERENT model family. It never browses: it
+        # returns assignments the researcher executes.
+        self.critic_enabled = _flag("CRITIC_ENABLED", True)
+        self.critic_model_name = os.environ.get(
+            "CRITIC_MODEL_NAME", "deepseek-ai/DeepSeek-V4-Flash"
+        ).strip()
+        self.critic_reasoning_effort = _effort_env("CRITIC_REASONING_EFFORT", "medium")
+        self.critic_max_tokens = max(800, _int_env("CRITIC_MAX_TOKENS", 3000))
+        # 0 = no ceiling: the critic decides how many checks it needs.
+        self.critic_assignment_limit = max(0, _int_env("CRITIC_ASSIGNMENT_LIMIT", 0))
+        # Open-ended research (app.open_research): the documented verbs and
+        # phase lists are a BASELINE. The model may read any public page or
+        # run an open-web search it invents, as long as it says why; the URL
+        # policy and the evidence pipeline are what stay fixed.
+        self.open_research_enabled = _flag("OPEN_RESEARCH_ENABLED", True)
+        self.open_research_max_chars = max(
+            500, _int_env("OPEN_RESEARCH_MAX_CHARS", 12000)
+        )
+        # 0 = no per-reply action ceiling (the researcher decides how many
+        # moves one iteration needs).
+        self.max_actions_per_reply = max(0, _int_env("MAX_ACTIONS_PER_REPLY", 0))
+        # Eight-dimension opportunity scoring (app.scoring).
+        self.scoring_enabled = _flag("SCORING_ENABLED", True)
+        # Adaptive allocation: extra research slots spent on the strongest
+        # candidates that still have unresolved questions.
+        self.investigation_capacity = max(0, _int_env("INVESTIGATION_CAPACITY", 6))
+        self.investigation_max_targets = max(1, _int_env("INVESTIGATION_MAX_TARGETS", 8))
+
         # --- research model (OpenAI-compatible; DeepInfra MiMo-V2.6-Flash default)
         # MiMo-V2.6-Flash: a thinking model with native vision and 1M context.
         # It reasons, orchestrates, reads screenshots, and emits JSON actions.

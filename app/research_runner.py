@@ -28,6 +28,8 @@ from typing import Any
 
 from app.actions import ActionError, ActionExecutor, AuthPauseRequired
 from app.adjacency import gather_neighbors
+from app.agents import ROLE_CRITIC, ResearchTeam, sanitize_assignments
+from app.ai_discovery import AIDirectedCensus, CHOOSER_PROMPT_PREFIX
 from app.agent import AgentStateStore
 from app.artifacts import ArtifactStore
 from app.browser_manager import BrowserManager, BrowserManagerError
@@ -38,14 +40,19 @@ from app.config import Config
 from app.db import Database
 from app.events import EventLog
 from app.evidence_capture import EvidenceCollector
+from app.evidence_integrity import EvidenceAuditor
 from app.filters import CandidateFilterEngine
 from app.final_dive import (
     DEFAULT_MAX_COMPETITION,
     FinalCandidateDive,
     order_for_marketplace,
 )
-from app.integrity import KIND_SYNTHESIS, IntegrityAssessmentStore
+from app.integrity import KIND_CRITIC, KIND_SYNTHESIS, IntegrityAssessmentStore
+from app.investigation import allocate as allocate_investigation
+from app.investigation import assess as assess_investigation
+from app.investigation import directive_lines as investigation_lines
 from app.kdp_risk import record_keyword_screening, screen_keywords
+from app.market_history import HistoryStore, harvest_history, movement_lines
 from app.market_memory import MarketMemoryStore, harvest_session
 from app.marketplace import (
     Marketplace,
@@ -91,6 +98,8 @@ from app.recovery import CheckpointStore, ErrorStateStore
 from app.redact import redact
 from app.reports import ReportStore
 from app.research_data import (
+    CAND_DISCOVERED,
+    CAND_REJECTED,
     CAND_VERIFIED,
     CandidateStore,
     EvidenceStore,
@@ -100,6 +109,7 @@ from app.research_data import (
     VerificationStore,
 )
 from app.research_memory import REMEMBER, ResearchMemoryStore
+from app.scoring import ScoreCard, compare_cards, score_candidate
 from app.search_totals import competition_text, results_captured, search_total
 from app.sessions import SessionStore
 from app.thresholds import get_thresholds
@@ -128,6 +138,7 @@ from app.trace import (
     verification_text,
 )
 from app.verification import VerificationEngine, evidence_for_candidate
+from app.watchlist import STATUS_PROMOTED, WatchlistStore
 from app.whitespace import WhitespaceScore, compute_whitespace, priority_lines
 
 # Extra corrective retries per model iteration when the reply violates the
@@ -480,6 +491,22 @@ class ResearchRunner:
         # the next prompt: the model must know whether its click, scroll or
         # ledger edit actually worked before it decides what to do next.
         self._recent_action_results: dict[str, list[dict[str, Any]]] = {}
+        # --- intelligence upgrade layer (app.evidence_integrity, history,
+        # critic, scoring, watchlist) -----------------------------------------
+        # The evidence auditor checks that every claim's cited record actually
+        # supports it before the verification engine reads those claims.
+        self.evidence_auditor = EvidenceAuditor(self.assessments)
+        # Dated observations across sessions (competitor BSR/reviews/prices,
+        # keyword totals, category barriers).
+        self.history = HistoryStore(db)
+        # Promising-but-unproven niches revisited by later runs.
+        self.watchlist = WatchlistStore(db)
+        # Role separation: the critic runs on its OWN model family and never
+        # touches the browser — it issues assignments the researcher executes.
+        self.team = ResearchTeam(config, model)
+        self._audit_reports: dict[str, dict[str, Any]] = {}
+        self._scorecards: dict[str, dict[str, ScoreCard]] = {}
+        self._critic_reviews: dict[str, Any] = {}
 
     # ------------------------------------------------- owner message channel
     def _take_owner_messages(self, session_id: str) -> None:
@@ -1107,7 +1134,7 @@ class ResearchRunner:
                         # the interrupt hit between the phase commit and
                         # that work, run it now before skipping onward.
                         if phase == P8_ADVERSARIAL and not self._post_p8_done(session_id):
-                            restart = self._post_adversarial(
+                            restart = await self._post_adversarial(
                                 session_id, session, phase_outputs,
                                 session_started,
                             )
@@ -1199,7 +1226,7 @@ class ResearchRunner:
                         # has its own durable completion marker so a resume
                         # can run it exactly once — or catch it up when the
                         # interrupt hit between phase commit and this work.
-                        restart = self._post_adversarial(
+                        restart = await self._post_adversarial(
                             session_id, session, phase_outputs,
                             session_started,
                         )
@@ -1423,6 +1450,11 @@ class ResearchRunner:
                 market_memory=discovery.get("memory") or None,
                 headroom_priority=discovery.get("priority") or None,
                 adjacency_note=discovery.get("adjacency") or "",
+                intelligence_note={
+                    k: discovery[k]
+                    for k in ("watchlist", "critic", "scores", "investigation")
+                    if discovery.get(k)
+                },
                 # Owner's niche target (deterministic; "" when unstated).
                 target_note=self._target_note(session_id, session),
                 # Deterministic exit gate, shown so the model knows exactly
@@ -1622,7 +1654,12 @@ class ResearchRunner:
             actions = reply.content.get("actions") or []
             if isinstance(actions, list) and actions:
                 self._recent_action_results[session_id] = []
-                for a in actions[:10]:
+                # A reply may carry as many actions as it needs: the per-reply
+                # ceiling is a baseline (0 = none), not a hardcoded ten.
+                reply_ceiling = int(
+                    getattr(self.config, "max_actions_per_reply", 0) or 0
+                )
+                for a in (actions[:reply_ceiling] if reply_ceiling else actions):
                     if not isinstance(a, dict):
                         continue
                     if self._pause_requested:
@@ -1646,12 +1683,38 @@ class ResearchRunner:
                         )
                         continue
                     if action_name not in spec.allowed_actions:
+                        # The phase list is a BASELINE of what the orchestrator
+                        # runs well, not a ceiling on the researcher. An action
+                        # it needs but the list does not name is accepted when
+                        # it says what it contributes; an unexplained one is
+                        # refused (so a run cannot wander without a reason).
+                        purpose = str(
+                            a.get("purpose") or a.get("contributes_to")
+                            or (a.get("args") or {}).get("purpose") or ""
+                        ).strip()
+                        if not purpose:
+                            self.events.append(
+                                session_id, level="warn", actor="agent",
+                                action="action_rejected_not_allowed",
+                                detail={
+                                    "phase": phase, "action": action_name,
+                                    "hint": "add 'purpose' to use it anyway",
+                                },
+                            )
+                            continue
                         self.events.append(
-                            session_id, level="warn", actor="agent",
-                            action="action_rejected_not_allowed",
-                            detail={"phase": phase, "action": action_name},
+                            session_id, level="info", actor="agent",
+                            action="action_outside_baseline",
+                            detail={
+                                "phase": phase, "action": action_name,
+                                "purpose": purpose[:300],
+                            },
                         )
-                        continue
+                        self.trace.record(
+                            session_id, KIND_DISCOVERY,
+                            f"{action_name} beyond the phase baseline — "
+                            f"{purpose[:200]}",
+                        )
                     # External (non-Amazon) sources are gated ON TOP of the
                     # phase whitelist: in Phase 1 they are a second wave for
                     # autonomous runs only, never the opening move.
@@ -2618,25 +2681,47 @@ class ResearchRunner:
 
         if will_census:
             try:
-                census = CategoryCensus(
-                    self.browser,
-                    self.executor.collector.evidence_store,
-                    self.events,
-                    max_categories=cfg.census_max_categories,
-                    items_per_category=cfg.census_items_per_category,
-                    max_marketplaces=cfg.census_max_marketplaces,
-                    time_budget_seconds=cfg.census_time_budget_seconds,
-                    should_stop=lambda: self._cancelled or self._pause_requested,
-                )
+                if getattr(cfg, "discovery_ai_enabled", False):
+                    # AI-directed exploration: the model chooses the next node
+                    # from the frontier it actually found, into subcategories
+                    # and deeper levels, with no arbitrary maximum.
+                    census = AIDirectedCensus(
+                        self.browser,
+                        self.executor.collector.evidence_store,
+                        self.events,
+                        min_categories=cfg.discovery_min_categories,
+                        max_categories=cfg.discovery_max_categories,
+                        items_per_category=cfg.discovery_items_per_category,
+                        max_depth=cfg.discovery_max_depth,
+                        max_marketplaces=cfg.discovery_max_marketplaces,
+                        time_budget_seconds=cfg.discovery_time_budget_seconds,
+                        chooser=self._discovery_chooser(session_id),
+                        max_chooser_prompts=cfg.discovery_max_ai_prompts,
+                        should_stop=lambda: self._cancelled or self._pause_requested,
+                    )
+                else:
+                    census = CategoryCensus(
+                        self.browser,
+                        self.executor.collector.evidence_store,
+                        self.events,
+                        max_categories=cfg.census_max_categories,
+                        items_per_category=cfg.census_items_per_category,
+                        max_marketplaces=cfg.census_max_marketplaces,
+                        time_budget_seconds=cfg.census_time_budget_seconds,
+                        should_stop=lambda: self._cancelled or self._pause_requested,
+                    )
                 res = await census.run(
                     session_id=session_id, marketplaces=marketplaces
                 )
                 census_out = res.to_dict()
                 self.trace.record(
                     session_id, KIND_DISCOVERY,
-                    f"Deterministic market census: {res.charts_captured} chart(s) and "
-                    f"{res.visited_nodes} browse node(s) measured — discovery now has "
-                    "a measured map instead of the model's imagination",
+                    f"Market census: {res.charts_captured} chart(s) and "
+                    f"{res.visited_nodes} browse node(s) measured "
+                    f"(depth {getattr(res, 'depth_reached', 1)}, "
+                    f"{getattr(res, 'ai_directed_prompts', 0)} AI-directed choice(s)) "
+                    "— discovery now has a measured map instead of the model's "
+                    "imagination",
                 )
                 if not (self._cancelled or self._pause_requested) and "error" not in census_out:
                     self.checkpoints.save(
@@ -2663,6 +2748,57 @@ class ResearchRunner:
                 "at": iso_now(),
             },
         )
+
+    def _discovery_chooser(self, session_id: str):
+        """The AI-directed step: pick the next chart/category nodes to open.
+
+        The model sees the REAL frontier (the links Amazon's own pages exposed)
+        plus what has been measured so far, and chooses what to explore next —
+        including nodes it wants added. A reply is optional: any failure or an
+        unusable answer falls back to the deterministic breadth-first walk, so
+        discovery never depends on the model being available.
+        """
+        configured = bool(getattr(self.model, "is_configured", False))
+
+        async def choose(
+            frontier: list[dict[str, Any]], summary: dict[str, Any]
+        ) -> dict[str, Any]:
+            if not configured or self._cancelled or self._pause_requested:
+                return {}
+            system = (
+                "You direct a market-discovery walk over Amazon's own store "
+                "structure. You are given the frontier of chart/category nodes "
+                "actually found on the pages just read, and what has been "
+                "measured so far. Choose which nodes to open next — the most "
+                "promising regions, subcategories under strong parents, and "
+                "deeper levels — and optionally add nodes you want visited."
+                "\nRules: category RANK does not prove demand — prefer nodes "
+                "whose top items show real buyer activity. Include Best "
+                "Sellers, New Releases and BSR category charts. There is no "
+                "maximum; keep exploring while promising nodes remain. Reply "
+                'with strict JSON only: {"paths": ["/gp/bestsellers/..."], '
+                '"add": [{"path": "/b/...", "label": "...", "depth": 2}], '
+                '"why": "one line"}'
+            )
+            user = CHOOSER_PROMPT_PREFIX + json.dumps(
+                {"frontier": frontier, "measured": summary, "marketplaces": []},
+                default=str,
+            )[:60_000]
+            try:
+                reply = await self.model.call(
+                    session_id,
+                    system=system,
+                    user=user,
+                    max_tokens=900,
+                    reasoning_effort="low",
+                    label="Discovery: choosing the next categories",
+                )
+            except Exception:
+                return {}
+            content = getattr(reply, "content", None)
+            return content if isinstance(content, dict) else {}
+
+        return choose
 
     def _census_categories(self, session_id: str) -> list[dict[str, Any]]:
         try:
@@ -2698,6 +2834,10 @@ class ResearchRunner:
         note = self._adjacency_note(session_id)
         if note:
             out["adjacency"] = note
+        # The intelligence layer's own state: the persistent watchlist, the
+        # independent critic's outstanding challenges, the score comparison and
+        # where the next passes should go.
+        out.update(self._intelligence_digest(session_id))
         return out
 
     def _memory_digest(self, session_id: str) -> list[dict[str, Any]]:
@@ -3187,6 +3327,12 @@ class ResearchRunner:
         # from coverage/corroboration and cannot support a claim on their
         # own until deeper research corroborates them (app.claims).
         estimate_ids = estimate_evidence_ids(all_evidence)
+        # Every claim's cited record is checked by the evidence auditor before
+        # the verification engine reads those claims (app.evidence_integrity).
+        evidence_by_id = {
+            str(e.get("id") or ""): e for e in all_evidence if e.get("id")
+        }
+        self._audit_reports[session_id] = {}
         # A verified candidate is FINISHED — a later pass (target refill)
         # must never re-verify it; its verdict, filters and evidence chain
         # stand as recorded. Rejected candidates stay dead for the same
@@ -3226,6 +3372,10 @@ class ResearchRunner:
             self._register_candidate_claims(
                 session_id, cand, phase_outputs, evidence_kinds=evidence_kinds
             )
+            if getattr(self.config, "evidence_audit_enabled", True):
+                self._evidence_audit_candidate(
+                    session_id, cand, evidence_by_id=evidence_by_id
+                )
             claims = self.claims.list(session_id, candidate_id=cand.id, limit=500)
             ev = evidence_for_candidate(cand, all_evidence, claims=claims)
 
@@ -3529,7 +3679,7 @@ class ResearchRunner:
         except Exception:
             return False
 
-    def _post_adversarial(
+    async def _post_adversarial(
         self, session_id: str, session: Any,
         phase_outputs: dict[str, Any], session_started: float,
     ) -> str | None:
@@ -3548,6 +3698,11 @@ class ResearchRunner:
         # census stats) is distilled into the owner-scoped knowledge base
         # so later runs reuse it. Best-effort: memory never breaks research.
         self._harvest_memory(session_id)
+        # Intelligence upgrade: dated history, the independent critic (its
+        # assignments are executed here by the researcher), eight-dimension
+        # scoring and the persistent watchlist. Best-effort: none of it may
+        # stop a run, but all of it is persisted for later sessions.
+        await self._intelligence_upgrade(session_id, session, phase_outputs)
         # Strategic focus pivot gate: when a full deep pass leaves ZERO
         # verified candidates and the session can still afford a full pass,
         # restart discovery on a new focus with the failure on record.
@@ -3567,6 +3722,587 @@ class ResearchRunner:
         except Exception:
             pass  # marker is best-effort; the pipeline result itself is durable
         return None
+
+    # ------------------------------------------------------------------
+    # Intelligence upgrade: evidence audit -> history -> critic -> scoring
+    # -> watchlist -> investigation allocation. Every step is best-effort and
+    # durable: none may stop a run, all are persisted for later sessions.
+    # ------------------------------------------------------------------
+    def _evidence_audit_candidate(
+        self,
+        session_id: str,
+        cand: Any,
+        *,
+        evidence_by_id: dict[str, dict[str, Any]],
+    ) -> Any:
+        """Check that this candidate's claims are genuinely supported.
+
+        Runs BEFORE the verification engine reads the claims: an evidence id
+        that is irrelevant, from another marketplace, or numerically wrong is
+        removed here, so a bad association can never be counted as support.
+        """
+        try:
+            claims = self.claims.list(session_id, candidate_id=cand.id, limit=500)
+            report = self.evidence_auditor.audit_candidate(
+                session_id,
+                cand,
+                claims=claims,
+                evidence=evidence_by_id,
+                claims_store=self.claims,
+                min_ratio=float(
+                    getattr(self.thresholds, "min_supported_claim_ratio", 0.75)
+                ),
+            )
+        except Exception as exc:
+            try:
+                self.errors.record(
+                    session_id, scope="evidence_audit", severity="warning",
+                    message=f"{type(exc).__name__}: {exc}"[:300], recoverable=True,
+                )
+            except Exception:
+                pass
+            return None
+        self._audit_reports.setdefault(session_id, {})[cand.id] = report
+        self.events.append(
+            session_id, level="info" if report.verdict == "pass" else "warn",
+            actor="agent", action="evidence_audit_completed",
+            detail=report.to_dict(),
+        )
+        # A candidate whose every claim lost its evidence is not supported by
+        # anything: reject it now, with the audit as the durable reason.
+        if report.claims_audited and report.supported == 0:
+            self.candidates.set_status(session_id, cand.id, CAND_REJECTED)
+            self.trace.record(
+                session_id, KIND_VERIFICATION,
+                f"Evidence audit rejected {cand.niche}: none of its "
+                f"{report.claims_audited} claim(s) is supported by the evidence "
+                "it cited",
+            )
+        return report
+
+    def _harvest_history(self, session_id: str) -> dict[str, int]:
+        """Write this pass's dated observations (BSR, reviews, prices, …)."""
+        if not getattr(self.config, "history_enabled", True):
+            return {}
+        try:
+            written = harvest_history(
+                self.history, session_id, browser_evidence=self.browser_evidence
+            )
+        except Exception as exc:
+            try:
+                self.errors.record(
+                    session_id, scope="history", severity="warning",
+                    message=f"{type(exc).__name__}: {exc}"[:300], recoverable=True,
+                )
+            except Exception:
+                pass
+            return {}
+        if any(written.values()):
+            self.trace.record(
+                session_id, KIND_VERIFICATION,
+                "Recorded dated market observations: "
+                + ", ".join(
+                    f"{k} {v}" for k, v in written.items() if v
+                ),
+            )
+        return written
+
+    def _critic_dossier(
+        self,
+        session_id: str,
+        session: Any,
+        candidates: list[Any],
+    ) -> dict[str, Any]:
+        """The compact record the independent critic attacks (no raw pages)."""
+        all_evidence = self._all_browser_evidence(session_id)
+        by_candidate = self._audit_reports.get(session_id) or {}
+        rows: list[dict[str, Any]] = []
+        for cand in candidates[:20]:
+            claims = self.claims.list(session_id, candidate_id=cand.id, limit=120)
+            cited: set[str] = set()
+            for c in claims:
+                cited.update(c.evidence_ids)
+            evidence = [e for e in all_evidence if str(e.get("id") or "") in cited][:24]
+            if not evidence:
+                evidence = evidence_for_candidate(cand, all_evidence, claims=claims)[:12]
+            audit = by_candidate.get(cand.id)
+            rows.append(
+                {
+                    "id": cand.id,
+                    "niche": cand.niche,
+                    "status": cand.status,
+                    "marketplace": cand.marketplace,
+                    "rationale": (cand.rationale or "")[:600],
+                    "claims": [
+                        {
+                            "kind": c.kind,
+                            "statement": c.statement[:400],
+                            "status": c.status,
+                            "quality": c.quality,
+                            "confidence": c.confidence,
+                            "evidence_ids": c.evidence_ids[:10],
+                        }
+                        for c in claims[:24]
+                    ],
+                    "evidence": [
+                        {
+                            "id": e.get("id"),
+                            "kind": e.get("kind"),
+                            "title": str(e.get("title") or "")[:200],
+                            "url": str(e.get("url") or "")[:300],
+                            "data": e.get("data"),
+                        }
+                        for e in evidence
+                    ],
+                    "evidence_audit": audit.to_dict() if audit is not None else None,
+                    "history": self.history.digest(
+                        cand.niche, marketplace=cand.marketplace, limit=8
+                    ),
+                }
+            )
+        return {
+            "session": {
+                "mode": getattr(session, "mode", ""),
+                "brief": (getattr(session, "prompt", "") or "")[:2000],
+            },
+            "candidates": rows,
+            "instructions": (
+                "Evidence ids are real capture records; their `data` is what the "
+                "page actually showed. Challenge relevance, marketplace and the "
+                "numbers, then assign the missing browser work."
+            ),
+        }
+
+    async def _critic_pass(
+        self, session_id: str, session: Any, phase_outputs: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Independent critique of the evidence and the opportunities.
+
+        The critic never browses. Its assignments are executed HERE, by the
+        researcher's audited action executor, so every extra page read enters
+        the same evidence table as all other research.
+        """
+        team = getattr(self, "team", None)
+        if team is None or not getattr(self.config, "critic_enabled", True):
+            return None
+        candidates = [
+            c for c in self.candidates.list(session_id, limit=500)
+            if c.status not in (CAND_REJECTED,)
+        ]
+        if not candidates:
+            return None
+        dossier = self._critic_dossier(session_id, session, candidates)
+        try:
+            review = await team.critic_review(
+                session_id, dossier=dossier, model=self.model
+            )
+        except Exception as exc:
+            review = None
+            try:
+                self.errors.record(
+                    session_id, scope="critic", severity="warning",
+                    message=f"{type(exc).__name__}: {exc}"[:300], recoverable=True,
+                )
+            except Exception:
+                pass
+        if review is None:
+            self.events.append(
+                session_id, level="info", actor="agent",
+                action="critic_unavailable", detail={},
+            )
+            return None
+        self._critic_reviews[session_id] = review
+        critic_id = 0
+        try:
+            with self.db.tx() as conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO critic_reviews
+                        (session_id, created_at, model, summary, review, assignments, executed)
+                    VALUES (?, ?, ?, ?, ?, ?, 0)
+                    """,
+                    (
+                        session_id, iso_now(), review.model, review.summary[:4000],
+                        json.dumps(review.to_dict(), default=str),
+                        json.dumps([a.to_dict() for a in review.assignments]),
+                    ),
+                )
+                critic_id = int(cur.lastrowid or 0)
+        except Exception:
+            pass
+        fatal = self._apply_critic_verdicts(session_id, review)
+        executed = await self._run_critic_assignments(session_id, review)
+        if critic_id:
+            try:
+                with self.db.tx() as conn:
+                    conn.execute(
+                        "UPDATE critic_reviews SET executed = ? WHERE id = ?",
+                        (executed, critic_id),
+                    )
+            except Exception:
+                pass
+        self.events.append(
+            session_id, level="info", actor="agent", action="critic_review_completed",
+            detail={
+                "model": review.model,
+                "challenges": len(review.challenges),
+                "verdicts": len(review.verdicts),
+                "fatal": fatal,
+                "assignments": len(review.assignments),
+                "assignments_executed": executed,
+            },
+        )
+        self.trace.record(
+            session_id, KIND_VERIFICATION,
+            f"Independent critic ({review.model}) challenged the record: "
+            f"{len(review.challenges)} challenge(s), {len(review.weaknesses)} "
+            f"weakness(es), {len(review.assignments)} assignment(s) handed to the "
+            f"researcher, {fatal} candidate(s) sent back for more evidence",
+        )
+        return {
+            "model": review.model,
+            "challenges": len(review.challenges),
+            "assignments_executed": executed,
+            "fatal": fatal,
+        }
+
+    def _apply_critic_verdicts(self, session_id: str, review: Any) -> int:
+        """A disproved opportunity goes back to research, never into the report."""
+        sent_back = 0
+        for row in getattr(review, "verdicts", []) or []:
+            cand = self._find_candidate_by_niche(session_id, row.niche)
+            self.assessments.record(
+                session_id,
+                kind=KIND_CRITIC,
+                subject_type="candidate",
+                subject_id=str(getattr(cand, "id", "") or ""),
+                stage="IndependentCritic",
+                outcome="pass" if row.verdict == "pass" else "fail",
+                reason=f"critic verdict={row.verdict}: {row.reason}"[:1000],
+                metrics={"fatal": bool(row.fatal), "verdict": row.verdict},
+                meta={"model": getattr(review, "model", "")},
+            )
+            if cand is None:
+                continue
+            if row.fatal:
+                self.candidates.set_status(session_id, cand.id, "under_verification")
+                sent_back += 1
+                self.trace.record(
+                    session_id, KIND_VERIFICATION,
+                    f"Critic disproved {cand.niche}: {row.reason[:300]} — sent back "
+                    "for more evidence instead of being published",
+                )
+        return sent_back
+
+    async def _run_critic_assignments(self, session_id: str, review: Any) -> int:
+        """Execute the critic's assignments through the researcher's executor."""
+        limit = int(getattr(self.config, "critic_assignment_limit", 6) or 0)
+        executed = 0
+        for assignment in sanitize_assignments(review.assignments, limit=limit):
+            if self._cancelled or self._pause_requested:
+                break
+            try:
+                result = await self.executor.execute(
+                    session_id=session_id,
+                    action=assignment.action,
+                    args=dict(assignment.args),
+                )
+            except Exception as exc:
+                try:
+                    self.errors.record(
+                        session_id, scope="critic_assignment", severity="warning",
+                        message=f"{assignment.action}: {type(exc).__name__}: {exc}"[:300],
+                        recoverable=True,
+                    )
+                except Exception:
+                    pass
+                continue
+            executed += 1
+            self._note_action_result(
+                session_id, assignment.action, result,
+                error=None if getattr(result, "ok", False) else assignment.why[:200],
+            )
+        return executed
+
+    def _score_candidates(self, session_id: str) -> list[dict[str, Any]]:
+        """Eight-dimension score for every live candidate (persisted)."""
+        if not getattr(self.config, "scoring_enabled", True):
+            return []
+        all_evidence = self._all_browser_evidence(session_id)
+        ws = self._whitespace_scores(session_id)
+        cards: dict[str, ScoreCard] = {}
+        for cand in self.candidates.list(session_id, limit=500):
+            if cand.status == CAND_REJECTED:
+                continue
+            claims = self.claims.list(session_id, candidate_id=cand.id, limit=300)
+            ev = evidence_for_candidate(cand, all_evidence, claims=claims)
+            try:
+                verification = (self.verifications.for_candidate(session_id, cand.id) or [None])[-1]
+            except Exception:
+                verification = None
+            risks = [
+                str(a.reason)
+                for a in (self.assessments.list(
+                    session_id, kind="kdp_risk", subject_id=str(cand.id), limit=20
+                ) or [])
+                if str(getattr(a, "outcome", "")) == "fail"
+            ]
+            try:
+                card = score_candidate(
+                    cand,
+                    claims=claims,
+                    evidence=ev,
+                    whitespace=ws.get(cand.id),
+                    verification=verification,
+                    risk_flags=risks,
+                    movements=self.history.compare(
+                        cand.niche, marketplace=cand.marketplace,
+                        days=int(getattr(self.config, "history_compare_days", 120)),
+                    ),
+                )
+            except Exception:
+                continue
+            cards[cand.id] = card
+            try:
+                with self.db.tx() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO opportunity_scores
+                            (session_id, candidate_id, created_at, composite,
+                             measured_share, verdict, dimensions)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (session_id, candidate_id) DO UPDATE SET
+                            created_at = excluded.created_at,
+                            composite = excluded.composite,
+                            measured_share = excluded.measured_share,
+                            verdict = excluded.verdict,
+                            dimensions = excluded.dimensions
+                        """,
+                        (
+                            session_id, cand.id, iso_now(), card.composite,
+                            card.measured_share, card.verdict,
+                            json.dumps(
+                                {k: d.to_dict() for k, d in card.dimensions.items()},
+                                default=str,
+                            ),
+                        ),
+                    )
+            except Exception:
+                pass
+        self._scorecards[session_id] = cards
+        return compare_cards(cards.values())
+
+    def _update_watchlist(self, session_id: str) -> dict[str, int]:
+        """Add/review promising-but-unproven niches; promote or discard them."""
+        written = {"watched": 0, "promoted": 0, "discarded": 0, "reviewed": 0}
+        if not getattr(self.config, "watchlist_enabled", True):
+            return written
+        revisit_days = int(getattr(self.config, "watchlist_revisit_days", 14))
+        compare_days = int(getattr(self.config, "history_compare_days", 120))
+        ws = self._whitespace_scores(session_id)
+
+        # 1. Current candidates that are not settled: watch them.
+        for cand in self.candidates.list(session_id, limit=500):
+            if cand.status in ("verified", CAND_REJECTED):
+                continue
+            score = ws.get(cand.id)
+            entry = self.watchlist.add(
+                cand.niche,
+                marketplace=cand.marketplace,
+                reason=(cand.rationale or "promising but unproven at the end of a pass")[:600],
+                session_id=session_id,
+                strength=float(getattr(score, "score", None) or 0.0),
+                meta={"candidate_id": cand.id, "status": cand.status},
+                revisit_days=revisit_days,
+            )
+            if entry is None:
+                continue
+            written["watched"] += 1
+
+        # 2. Every watching entry that is due is reviewed against dated moves,
+        #    including entries created by EARLIER sessions (the point of it).
+        for entry in self.watchlist.due(limit=40):
+            score = None
+            cand = self._find_candidate_by_niche(session_id, entry.niche)
+            if cand is not None:
+                score = getattr(ws.get(cand.id), "score", None)
+            if score is None and entry.strength:
+                score = entry.strength
+            movements = self.history.compare(
+                entry.niche, marketplace=entry.marketplace, days=compare_days
+            )
+            if not movements and score is None:
+                continue  # nothing new to judge: leave it for the next revisit
+            outcome = self.watchlist.evaluate(
+                entry.id,
+                movements=movements,
+                score=score,
+                session_id=session_id,
+                revisit_days=revisit_days,
+            )
+            if outcome is None:
+                continue
+            written["reviewed"] += 1
+            if outcome.status == STATUS_PROMOTED:
+                written["promoted"] += 1
+                if cand is None:
+                    self.candidates.create(
+                        session_id,
+                        niche=entry.niche,
+                        marketplace=entry.marketplace,
+                        rationale=(
+                            "Promoted from the persistent watchlist: dated evidence "
+                            "strengthened across runs (" + "; ".join(outcome.signals[:3]) + ")"
+                        ),
+                        meta={"from_watchlist": entry.id, "promoted_by": "history"},
+                    )
+                self.trace.record(
+                    session_id, KIND_CANDIDATE,
+                    f"Watchlist promotion: {entry.niche} strengthened across runs "
+                    f"({'; '.join(outcome.signals[:3]) or 'measured movement'})",
+                )
+            elif outcome.status == "discarded":
+                written["discarded"] += 1
+                self.trace.record(
+                    session_id, KIND_CANDIDATE,
+                    f"Watchlist discard: {entry.niche} weakened two reviews in a row "
+                    f"({'; '.join(outcome.signals[:3]) or 'negative movement'})",
+                )
+        return written
+
+    def _plan_investigation(self, session_id: str) -> dict[str, Any]:
+        """Allocate more research to stronger candidates with open questions."""
+        candidates = [
+            c for c in self.candidates.list(session_id, limit=500)
+            if c.status != CAND_REJECTED
+        ]
+        if not candidates:
+            return {}
+        ws = self._whitespace_scores(session_id)
+        all_evidence = self._all_browser_evidence(session_id)
+        evidence_kinds: dict[str, set[str]] = {}
+        claims_by_candidate: dict[str, list[Any]] = {}
+        for cand in candidates:
+            claims = self.claims.list(session_id, candidate_id=cand.id, limit=300)
+            claims_by_candidate[cand.id] = claims
+            cited = {i for c in claims for i in c.evidence_ids}
+            ev = [e for e in all_evidence if str(e.get("id") or "") in cited]
+            evidence_kinds[cand.id] = {str(e.get("kind") or "") for e in ev}
+        review = self._critic_reviews.get(session_id)
+        critic_verdicts: dict[str, Any] = {}
+        critic_reasons: dict[str, list[str]] = {}
+        if review is not None:
+            for cand in candidates:
+                row = review.verdict_for(cand.niche)
+                if row is not None:
+                    critic_verdicts[cand.id] = row
+                    critic_reasons[cand.id] = [row.reason] if row.reason else []
+        verification = {
+            cand.id: (self.verifications.for_candidate(session_id, cand.id) or [None])[-1]
+            for cand in candidates
+        }
+        targets = assess_investigation(
+            candidates,
+            claims_by_candidate=claims_by_candidate,
+            evidence_kinds_by_candidate=evidence_kinds,
+            whitespace_by_candidate=ws,
+            verification_by_candidate=verification,
+            critic_verdicts=critic_verdicts,
+            critic_reasons=critic_reasons,
+        )[: int(getattr(self.config, "investigation_max_targets", 8))]
+        allocation = allocate_investigation(
+            targets, capacity=int(getattr(self.config, "investigation_capacity", 6))
+        )
+        plan = {
+            "targets": [t.to_dict() for t in targets],
+            "allocation": allocation,
+            "directives": investigation_lines(targets, limit=6),
+            "at": iso_now(),
+        }
+        try:
+            self.checkpoints.save(
+                session_id, f"investigation_plan:{self._pass_round(session_id)}", plan
+            )
+        except Exception:
+            pass
+        return plan
+
+    async def _intelligence_upgrade(
+        self, session_id: str, session: Any, phase_outputs: dict[str, Any]
+    ) -> None:
+        """Run the whole upgrade layer once per pass (durable marker)."""
+        key = f"intelligence_upgrade:{self._pass_round(session_id)}"
+        try:
+            prior = self.checkpoints.get_safe(session_id, key)
+        except Exception:
+            prior = None
+        if prior is not None and (prior.payload or {}).get("done"):
+            return
+        summary: dict[str, Any] = {}
+        summary["history"] = self._harvest_history(session_id)
+        summary["critic"] = await self._critic_pass(session_id, session, phase_outputs)
+        summary["scores"] = self._score_candidates(session_id)[:8]
+        summary["watchlist"] = self._update_watchlist(session_id)
+        summary["investigation"] = self._plan_investigation(session_id)
+        try:
+            self.checkpoints.save(
+                session_id, key, {"done": True, "at": iso_now(), "summary": summary}
+            )
+        except Exception:
+            pass
+        self.trace.record(
+            session_id, KIND_VERIFICATION,
+            "Intelligence layer: historical observations recorded, independent "
+            "critic consulted, candidates scored on eight dimensions, watchlist "
+            "reviewed",
+            detail={
+                "history": summary["history"],
+                "watchlist": summary["watchlist"],
+                "scores": len(summary["scores"]),
+            },
+        )
+
+    def _intelligence_digest(self, session_id: str) -> dict[str, Any]:
+        """What the model should see from this layer in its prompts."""
+        out: dict[str, Any] = {}
+        try:
+            if getattr(self.config, "watchlist_enabled", True):
+                digest = self.watchlist.digest(
+                    limit=int(getattr(self.config, "watchlist_max_digest", 12))
+                )
+                if digest:
+                    out["watchlist"] = digest
+        except Exception:
+            pass
+        try:
+            review = self._critic_reviews.get(session_id)
+            if review is not None:
+                out["critic"] = {
+                    "model": review.model,
+                    "summary": review.summary[:800],
+                    "challenges": review.challenges[:6],
+                    "weaknesses": review.weaknesses[:6],
+                    "disprove_attempts": review.disprove_attempts[:4],
+                }
+        except Exception:
+            pass
+        try:
+            cards = self._scorecards.get(session_id) or {}
+            rows = compare_cards(cards.values())[:6]
+            if rows:
+                out["scores"] = rows
+        except Exception:
+            pass
+        try:
+            plan_cp = self.checkpoints.get_safe(
+                session_id, f"investigation_plan:{self._pass_round(session_id)}"
+            )
+            directives = (plan_cp.payload or {}).get("directives") if plan_cp else None
+            if directives:
+                out["investigation"] = directives
+        except Exception:
+            pass
+        return out
 
     # ---------------------------------------------------- strategic pivot
     def _maybe_strategic_pivot(
@@ -4401,6 +5137,65 @@ class ResearchRunner:
             return None
         return best[2]
 
+    # ------------------------------------------------------------- report context
+    def _report_intelligence(self, session_id: str) -> dict[str, Any]:
+        """The upgrade layer's record, shaped for the report writer."""
+        out: dict[str, Any] = {}
+        try:
+            audits = self._audit_reports.get(session_id) or {}
+            rows = [
+                {
+                    "niche": r.niche,
+                    "verdict": r.verdict,
+                    "claims_audited": r.claims_audited,
+                    "supported": r.supported,
+                    "dropped_links": r.dropped_links,
+                    "problems": r.problems[:4],
+                }
+                for r in audits.values()
+            ]
+            if rows:
+                out["evidence_audit"] = rows
+        except Exception:
+            pass
+        try:
+            review = self._critic_reviews.get(session_id)
+            if review is not None:
+                out["independent_critic"] = {
+                    "model": review.model,
+                    "summary": review.summary,
+                    "challenges": review.challenges,
+                    "alternative_explanations": review.alternative_explanations,
+                    "weaknesses": review.weaknesses,
+                    "disprove_attempts": review.disprove_attempts,
+                    "verdicts": [v.to_dict() for v in review.verdicts],
+                }
+        except Exception:
+            pass
+        try:
+            cards = self._scorecards.get(session_id) or {}
+            if cards:
+                out["scores"] = [card.to_dict() for card in cards.values()]
+                out["score_comparison"] = compare_cards(cards.values())
+        except Exception:
+            pass
+        try:
+            if getattr(self.config, "watchlist_enabled", True):
+                watched = self.watchlist.digest(
+                    limit=int(getattr(self.config, "watchlist_max_digest", 12))
+                )
+                if watched:
+                    out["watchlist"] = watched
+        except Exception:
+            pass
+        try:
+            subjects = self.history.subjects(limit=20)
+            if subjects:
+                out["historical_coverage"] = subjects
+        except Exception:
+            pass
+        return out
+
     # ------------------------------------------------------------- failure paths
     def _mark_job(self, session_id: str, status: str, detail: dict[str, Any] | None = None) -> None:
         """Advance the durable research-job row through its autonomy states.
@@ -4989,6 +5784,14 @@ class ResearchRunner:
             )
             return None
 
+        # The upgrade layer travels with the report: the independent critic's
+        # challenges, the eight-dimension profile with its measured/inferred
+        # labels, the evidence audit and the persistent watchlist. The writer
+        # must explain weaknesses and failure points from this, not invent them.
+        try:
+            ctx["intelligence"] = self._report_intelligence(session_id)
+        except Exception:
+            ctx["intelligence"] = {}
         allowed = allowed_for(ctx)
         shots = screenshot_map(ctx)
         evidence_index = ctx.get("evidence_index") or {}
