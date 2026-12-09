@@ -30,6 +30,7 @@ from typing import Any
 from urllib.parse import quote_plus, urlparse
 
 from app import model_browser
+from app.ads_manager import AdsStore, parse_asin
 from app.amazon_auth import ACCOUNT_AMAZON, AmazonAuthManager
 from app.browser_manager import (
     BrowserManager,
@@ -207,12 +208,16 @@ class ActionExecutor:
         collector: EvidenceCollector,
         amazon_auth: AmazonAuthManager,
         events: EventLog,
+        ads: AdsStore | None = None,
     ) -> None:
         self.config = config
         self.browser = browser
         self.collector = collector
         self.amazon_auth = amazon_auth
         self.events = events
+        # Amazon Ads Manager ledger (optional: the runner wires its own store,
+        # mini sessions and tests may not have one).
+        self.ads = ads
         # Marketplace rotation state within a research run.
         self._marketplace_cycle: list[Marketplace] = []
         self._cycle_pos = 0
@@ -563,6 +568,249 @@ class ActionExecutor:
             )
         finally:
             await self.browser.close_page(page)
+
+    # ---- Amazon Ads Manager actions ----------------------------------------
+    def _ads_store(self, session_id: str) -> AdsStore:
+        if self.ads is None:
+            # A run always has a ledger; a test double may not. Derive one from
+            # the collector's database so the action still records evidence.
+            db = getattr(getattr(self.collector, "evidence_store", None), "db", None)
+            if db is None:
+                raise ActionError(
+                    "Amazon Ads ledger is not wired for this session"
+                )
+            self.ads = AdsStore(db)
+        return self.ads
+
+    async def _do_ads_profile_book(
+        self, session_id: str, args: dict[str, Any]
+    ) -> ActionResult:
+        """Open the submitted book and record its profile from the real page."""
+        asin = parse_asin(str(args.get("asin") or args.get("url") or ""))
+        if not asin:
+            raise ActionError(
+                "ads_profile_book requires a valid 10-character ASIN"
+            )
+        mkt = self._marketplace_for(args)
+        page = await self.browser.open_marketplace(mkt, f"/dp/{asin}")
+        try:
+            await self._check_auth_wall(page, session_id)
+            captured = await self.collector.capture_product_page(
+                page, session_id=session_id, marketplace=mkt,
+                screenshot=bool(args.get("screenshot", True)),
+            )
+            data = dict(captured.record.data or {})
+            reviews = data.get("reviews") if isinstance(data.get("reviews"), list) else []
+            fields = {
+                "title": data.get("title") or "",
+                "author": data.get("author") or data.get("byline") or "",
+                "price": data.get("price") or "",
+                "formats": data.get("formats") or [],
+                "categories": data.get("category_path") or [],
+                "bsr": {
+                    "best_seller_rank": data.get("best_seller_rank"),
+                    "category": data.get("best_seller_category") or "",
+                    "ranks": data.get("sales_ranks") or [],
+                },
+                "reviews": {
+                    "review_count": data.get("review_count"),
+                    "rating": data.get("rating"),
+                    "snippets": reviews[:12],
+                },
+                "description": data.get("description") or "",
+                "cover_url": data.get("cover_image") or data.get("image") or "",
+                "publication": data.get("publication_date") or "",
+                "publisher": data.get("publisher") or "",
+                "pages": data.get("print_length") or "",
+            }
+            store = self._ads_store(session_id)
+            store.upsert_profile(
+                session_id, asin=asin, marketplace=mkt.code, fields=fields,
+                evidence_ids=[captured.record.id],
+                note=f"profile read from the live product page on {mkt.code}",
+            )
+            # A book's own categories are eligible category-targeting entries.
+            for crumb in (data.get("category_path") or [])[:8]:
+                store.record_target(
+                    session_id, kind="category", value=str(crumb),
+                    rationale="category this book ranks in", confidence=0.9,
+                    evidence_ids=[captured.record.id],
+                )
+            return ActionResult(
+                action="ads_profile_book", ok=True, marketplace=mkt.code,
+                url=scrub_url(page.url), evidence_ids=[captured.record.id],
+                summary=(
+                    f"book profile for {asin}: title={bool(fields['title'])}, "
+                    f"categories={len(fields['categories'])}, "
+                    f"reviews={fields['reviews']['review_count']}"
+                ),
+            )
+        finally:
+            await self.browser.close_page(page)
+
+    async def _do_ads_verify_keyword(
+        self, session_id: str, args: dict[str, Any]
+    ) -> ActionResult:
+        """Search Amazon for ONE keyword and verify it on its own.
+
+        The page gives the measurements (printed total, result rows, review
+        counts, prices). The model gives the judgements it alone can make
+        (relevance to this book, buyer intent, advertising opportunity). Both
+        are required; a missing judgement is a rejection, never a guess.
+        """
+        keyword = " ".join(str(args.get("keyword") or args.get("query") or "").split())
+        if not keyword:
+            raise ActionError("ads_verify_keyword requires 'keyword'")
+        store = self._ads_store(session_id)
+        mkt = self._marketplace_for(args)
+        limit = int(getattr(self.config, "ads_max_searches_per_keyword", 0) or 0)
+        previous = 0
+        for row in store.keywords(session_id):
+            if row.keyword.lower() == keyword.lower() and row.marketplace == mkt.code:
+                previous = int((row.observations or {}).get("verification_searches") or 0)
+                break
+        if limit and previous >= limit:
+            raise ActionError(
+                f"{keyword!r} already used {previous} verification search(es) on "
+                f"{mkt.code} (ADS_MAX_SEARCHES_PER_KEYWORD={limit}). Use another "
+                "source (a competitor page, a category listing, a second page) "
+                "or record the measurements you already captured; the owner can "
+                "raise the setting."
+            )
+        page = await self.browser.open_marketplace(
+            mkt, _SEARCH_PATH.format(query=quote_plus(keyword)) + _DEPARTMENT_PARAM["all"]
+        )
+        try:
+            await self._check_auth_wall(page, session_id)
+            captured = await self.collector.capture_search_results(
+                page, session_id=session_id, marketplace=mkt, query=keyword,
+                max_items=int(args.get("max_items", 30)),
+                screenshot=bool(args.get("screenshot", True)),
+            )
+            data = captured[0].record.data if captured else {}
+            rows = data.get("results") or []
+            review_counts = [
+                int(r.get("review_count")) for r in rows
+                if isinstance(r, dict) and str(r.get("review_count") or "").isdigit()
+            ]
+            prices = [
+                str(r.get("price")) for r in rows
+                if isinstance(r, dict) and r.get("price")
+            ]
+            observations = {
+                "result_count": data.get("result_count"),
+                "results_captured": len(rows),
+                "top_asins": [r.get("asin") for r in rows[:10] if isinstance(r, dict) and r.get("asin")],
+                "top_titles": [r.get("title") for r in rows[:5] if isinstance(r, dict) and r.get("title")],
+                "average_reviews": (
+                    round(sum(review_counts) / len(review_counts), 1)
+                    if review_counts else None
+                ),
+                "median_reviews": (
+                    sorted(review_counts)[len(review_counts) // 2]
+                    if review_counts else None
+                ),
+                "price_range": [prices[0], prices[-1]] if prices else [],
+                "verification_searches": previous + 1,
+                "measured_at": mkt.code,
+            }
+            record = {
+                "keyword": keyword,
+                "marketplace": mkt.code,
+                "origin": str(args.get("origin") or "search_results"),
+                "relevance": args.get("relevance"),
+                "intent": args.get("intent"),
+                "opportunity": args.get("opportunity"),
+                "match_types": args.get("match_types"),
+                "evidence_ids": [captured.record.id],
+                "observations": observations,
+            }
+            result = store.merge_keywords(
+                session_id, [record], default_marketplace=mkt.code
+            )
+            verdict = (result.get("keywords") or [{}])[0]
+            return ActionResult(
+                action="ads_verify_keyword", ok=True, marketplace=mkt.code,
+                url=scrub_url(page.url), evidence_ids=[captured.record.id],
+                summary=(
+                    f"verified {keyword!r}: {verdict.get('status')} "
+                    f"({verdict.get('classification')}, score "
+                    f"{verdict.get('score')})"
+                    + (f" — {verdict.get('reason')}" if verdict.get("reason") else "")
+                ),
+            )
+        finally:
+            await self.browser.close_page(page)
+
+    async def _do_ads_keywords(
+        self, session_id: str, args: dict[str, Any]
+    ) -> ActionResult:
+        """Record keyword verifications the model already made from captures."""
+        items = args.get("keywords") or args.get("records") or []
+        if isinstance(items, dict):
+            items = [{**v, "keyword": k} if isinstance(v, dict) else {"keyword": k}
+                     for k, v in items.items()]
+        if not isinstance(items, list) or not items:
+            raise ActionError("ads_keywords requires a non-empty 'keywords' list")
+        ceiling = int(getattr(self.config, "ads_max_keywords_per_reply", 0) or 0)
+        batch = items[:ceiling] if ceiling else items
+        result = self._ads_store(session_id).merge_keywords(
+            session_id, batch,
+            default_marketplace=str(args.get("marketplace") or ""),
+        )
+        return ActionResult(
+            action="ads_keywords", ok=True, marketplace=str(args.get("marketplace") or ""),
+            url="", evidence_ids=[],
+            summary=(
+                f"keyword records: +{result['added']} new, {result['updated']} "
+                f"updated, {result['qualified']} qualified, "
+                f"{result['rejected']} rejected, {result['skipped']} skipped"
+            ),
+        )
+
+    async def _do_ads_target(
+        self, session_id: str, args: dict[str, Any]
+    ) -> ActionResult:
+        """Record an advertising target (competitor ASIN, category, negative)."""
+        kind = str(args.get("kind") or args.get("type") or "").strip().lower()
+        if kind in ("asin", "competitor"):
+            kind = "competitor_asin"
+        if kind in ("negative", "negatives"):
+            kind = "negative_keyword"
+        value = str(args.get("value") or args.get("asin") or args.get("keyword") or "")
+        target = self._ads_store(session_id).record_target(
+            session_id, kind=kind, value=value,
+            rationale=str(args.get("rationale") or args.get("why") or ""),
+            confidence=float(args.get("confidence") or 0.0),
+            evidence_ids=[str(e) for e in (args.get("evidence_ids") or [])],
+        )
+        if target is None:
+            raise ActionError(
+                "ads_target needs a valid kind (competitor_asin, category "
+                "or negative_keyword) and a non-empty value"
+            )
+        return ActionResult(
+            action="ads_target", ok=True, marketplace="", url="",
+            evidence_ids=list(target.evidence_ids),
+            summary=f"advertising target {target.kind}: {target.value}",
+        )
+
+    async def _do_ads_exhausted(
+        self, session_id: str, args: dict[str, Any]
+    ) -> ActionResult:
+        """Record honestly that keyword discovery has no fresh sources left."""
+        note = str(args.get("note") or args.get("reason") or "")
+        state = self._ads_store(session_id).set_exhausted(
+            session_id, note, exhausted=bool(args.get("exhausted", True))
+        )
+        return ActionResult(
+            action="ads_exhausted", ok=True, marketplace="", url="",
+            evidence_ids=[],
+            summary=(
+                f"discovery marked exhausted: {state['note'][:200]}"
+                if state["exhausted"] else "discovery exhaustion cleared"
+            ),
+        )
 
     async def _do_open_product(self, session_id: str, args: dict[str, Any]) -> ActionResult:
         asin = str(args.get("asin") or args.get("url") or "").strip()

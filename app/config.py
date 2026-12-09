@@ -268,6 +268,22 @@ class Config:
         self.investigation_capacity = max(0, _int_env("INVESTIGATION_CAPACITY", 6))
         self.investigation_max_targets = max(1, _int_env("INVESTIGATION_MAX_TARGETS", 8))
 
+        # --- Amazon Ads Manager (the fourth mode) ----------------------------
+        # The minimum keyword target is the OWNER's input; this default applies
+        # only when the dashboard sends none.
+        self.ads_default_min_keywords = max(1, _int_env("ADS_DEFAULT_MIN_KEYWORDS", 25))
+        # Safest-by-default browser budget: how many search pages one keyword
+        # verification may open before the executor asks the model to use a
+        # different source. 0 = no limit (the owner's explicit choice).
+        self.ads_max_searches_per_keyword = max(
+            0, _int_env("ADS_MAX_SEARCHES_PER_KEYWORD", 3)
+        )
+        # 0 = no per-reply keyword-record ceiling. A reply may carry the whole
+        # verified batch it just produced.
+        self.ads_max_keywords_per_reply = max(
+            0, _int_env("ADS_MAX_KEYWORDS_PER_REPLY", 0)
+        )
+
         # --- research model (OpenAI-compatible; DeepInfra MiMo-V2.6-Flash default)
         # MiMo-V2.6-Flash: a thinking model with native vision and 1M context.
         # It reasons, orchestrates, reads screenshots, and emits JSON actions.

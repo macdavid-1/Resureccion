@@ -157,11 +157,15 @@ def continuation_phase_note(phase: str) -> str:
     return ""
 
 
-def build_system_prompt(phase: str, *, continuation: bool = False) -> str:
+def build_system_prompt(
+    phase: str, *, continuation: bool = False, ads: str = ""
+) -> str:
     spec = SPECS[phase]
     return (
         owner_precedence_block()
         + "\n"
+        # Amazon Ads Manager contract (empty for the other three modes).
+        + (ads.strip() + "\n\n" if ads.strip() else "")
         +         "You are the reasoning core of Resurrección, a rigorous KDP market "
         "research agent. You work inside a deterministic research SYSTEM — the "
         "methodology is the discipline that keeps every run auditable, not a "
@@ -391,6 +395,7 @@ def build_user_prompt(
     continuation: bool = False,
     brief_limit: int = 0,
     memory_entries: list[Any] | None = None,
+    ads_note: str = "",
 ) -> str:
     spec = SPECS[phase]
     parts: list[str] = []
@@ -460,6 +465,13 @@ def build_user_prompt(
             "names the previous row and the verdict it earned there). Work "
             "them — do not orphan them and do not start from an empty slate."
         )
+
+    # --- Amazon Ads ledger (deterministic; this run's own record) ----------
+    # The model must see what it has already verified and what the minimum
+    # still owes, or it re-verifies the same keywords and reports a number it
+    # cannot support.
+    if ads_note:
+        parts.append("\nAMAZON ADS LEDGER (deterministic): " + ads_note)
 
     # --- niche target (deterministic; what the run owes the owner) ----------
     # Empty when the owner stated no target — nothing is invented here.

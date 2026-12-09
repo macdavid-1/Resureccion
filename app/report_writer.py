@@ -98,6 +98,15 @@ MODE_FRAMING = {
         "commercially, and which opportunities deserve the owner's attention "
         "first — with the evidence that justifies each."
     ),
+    "ads": (
+        "MODE — AMAZON ADS MANAGER. One book (its ASIN) and a minimum number of "
+        "verified keywords. The report must state the book profile, list the "
+        "verified keywords ranked by advertising opportunity with the "
+        "measurements behind each, name the exact/phrase/broad match "
+        "recommendations, give the competitor ASINs, eligible categories and "
+        "negative keywords, and state the shortfall honestly if the minimum was "
+        "not reached. Never invent search volume: autocomplete is intent data."
+    ),
 }
 
 _EMPTY_MODES = "MODE — report on the research exactly as the dossier presents it."

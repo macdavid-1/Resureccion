@@ -77,10 +77,25 @@
             <button type="button" class="mode-btn" data-mode="auto">
               <strong>Autonomous</strong><span>Discover niches for me</span>
             </button>
+            <button type="button" class="mode-btn" data-mode="ads">
+              <strong>Amazon Ads</strong><span>Keywords for one book</span>
+            </button>
           </div>
 
           <div class="panel">
             <div class="section">
+              <!-- Amazon Ads Manager inputs: the book and the countable goal. -->
+              <div id="f-ads-wrap" class="hidden">
+                <div class="field">
+                  <label for="ns-asin">Book ASIN</label>
+                  <input type="text" id="ns-asin" autocomplete="off" spellcheck="false"
+                         placeholder="B0ABC12345 — or paste the Amazon book URL">
+                </div>
+                <div class="field">
+                  <label for="ns-min-kw">Minimum verified keywords</label>
+                  <input type="number" id="ns-min-kw" min="1" max="2000" step="1" value="25">
+                </div>
+              </div>
               <div class="field" id="f-prompt-wrap">
                 <label for="ns-prompt" id="ns-prompt-label">Research brief</label>
                 <textarea id="ns-prompt" rows="5" placeholder="e.g. Low-content journals for competitive swimmers recovering from injury…"></textarea>
@@ -199,6 +214,21 @@
           <div class="panel">
             <div class="panel-h"><h2>Opportunities</h2></div>
             <div id="ws-opps"></div>
+          </div>
+
+          <!-- Amazon Ads Manager results: ranked keywords, match groups and
+               one-tap copy-all blocks. Hidden for the other three modes. -->
+          <div class="panel mt14 hidden" id="ads-panel">
+            <div class="panel-h">
+              <h2>Amazon Ads plan</h2>
+              <div class="row" style="gap:8px">
+                <button id="ads-download" class="btn small ghost">Download plan</button>
+                <button id="ads-refresh" class="btn small ghost">Refresh</button>
+              </div>
+            </div>
+            <div id="ws-ads" class="section">
+              <p class="muted" style="font-size:0.84rem;margin:0">The book profile, verified keywords and copy-ready match groups appear here as the run measures them.</p>
+            </div>
           </div>
 
           <div class="panel">

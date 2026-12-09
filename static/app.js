@@ -220,6 +220,8 @@
     // The intelligence layer: evidence audit, scores, critic, history,
     // watchlist. Durable state, so it renders for finished runs too.
     void loadIntelligence(id);
+    // Amazon Ads Manager results (hidden for the other three modes).
+    void loadAds(id);
     // Research that is actually moving shows its browser frames immediately.
     setLiveView(["running", "queued", "paused", "interrupted"].includes(session.status));
     try {
@@ -331,9 +333,139 @@
     el.innerHTML = parts.join("");
   }
 
+  // ---------- Amazon Ads Manager panel ----------
+  // Everything is durable state (the ads ledger is a database table), so a
+  // finished run renders exactly like a live one. Copy-all uses the
+  // clipboard and falls back to a selectable textarea.
+  async function loadAds(id) {
+    const el = $("#ws-ads");
+    const panel = $("#ads-panel");
+    if (!el || !panel) return;
+    try {
+      const d = await api(`/api/sessions/${id}/ads`);
+      panel.classList.toggle("hidden", d.mode !== "ads" && !(d.qualified || []).length);
+      renderAds(d);
+    } catch (e) {
+      el.innerHTML = `<p class="muted" style="font-size:0.82rem">${esc(e.message)}</p>`;
+    }
+  }
+
+  async function copyText(text, label) {
+    const value = String(text || "");
+    if (!value) { toast("Nothing to copy yet"); return; }
+    try {
+      await navigator.clipboard.writeText(value);
+      toast(`${label} copied`);
+      return;
+    } catch {}
+    // Clipboard API can be blocked (insecure context); show the text instead
+    // of silently failing.
+    const ta = document.createElement("textarea");
+    ta.value = value;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch {}
+    ta.remove();
+    toast(ok ? `${label} copied` : "Copy blocked — select the text and copy it");
+  }
+
+  function adsCopyBlock(title, text, id) {
+    const safe = esc(text || "");
+    return `<div style="margin:8px 0">`
+      + `<div class="row" style="justify-content:space-between;align-items:center;gap:8px">`
+      + `<strong style="font-size:0.86rem">${esc(title)}</strong>`
+      + `<button class="btn small ghost" data-copy="${esc(id)}">Copy all</button></div>`
+      + `<pre class="mono" style="white-space:pre-wrap;font-size:0.76rem;max-height:160px;overflow:auto;margin:4px 0 0">${safe || "—"}</pre>`
+      + `</div>`;
+  }
+
+  function renderAds(d) {
+    const el = $("#ws-ads");
+    if (!el) return;
+    const q = d.qualification || {};
+    const profile = d.profile || null;
+    const parts = [];
+    parts.push(`<div class="set-d" style="font-size:0.8rem">`
+      + `ASIN <strong>${esc(d.asin || "—")}</strong> · `
+      + `<strong>${q.qualified || 0}</strong> verified of ${q.minimum || 0} requested`
+      + (q.shortfall ? ` · <span style="color:var(--warn,#e0a030)">shortfall ${q.shortfall}</span>` : " · target met")
+      + ` · ${q.rejected || 0} rejected · ${(d.targets || []).length} targeting row(s)`
+      + (q.exhausted ? ` · discovery exhausted` : "") + `</div>`);
+
+    if (profile && (profile.title || profile.description)) {
+      parts.push(`<h3 style="margin:12px 0 6px;font-size:0.9rem">Book profile</h3>`);
+      parts.push(`<div class="set-d" style="font-size:0.8rem"><strong>${esc(profile.title || "—")}</strong>`
+        + (profile.author ? ` · ${esc(profile.author)}` : "")
+        + (profile.price ? ` · ${esc(profile.price)}` : "")
+        + `</div>`);
+      if ((profile.categories || []).length) {
+        parts.push(`<div class="muted" style="font-size:0.76rem">categories: ${(profile.categories || []).map((c) => typeof c === "string" ? esc(c) : esc(c.name || JSON.stringify(c))).join(" › ")}</div>`);
+      }
+      if (profile.positioning) parts.push(`<div class="muted" style="font-size:0.76rem">positioning: ${esc(profile.positioning)}</div>`);
+    }
+
+    const qualified = d.qualified || [];
+    if (qualified.length) {
+      parts.push(`<h3 style="margin:12px 0 6px;font-size:0.9rem">Verified keywords by opportunity</h3>`);
+      for (const [cls, rows] of Object.entries(d.by_classification || {})) {
+        if (!rows || !rows.length) continue;
+        parts.push(`<div class="set-d" style="font-size:0.8rem;margin-top:6px"><strong>${esc(cls)}</strong> (${rows.length})</div>`);
+        parts.push(`<ul class="muted" style="font-size:0.78rem;margin:2px 0 0 16px">`
+          + rows.slice(0, 40).map((k) => `<li><strong>${esc(k.keyword)}</strong> — score ${Number(k.score).toFixed(2)}`
+            + ` · match: ${(k.match_types || []).join("/") || "—"}`
+            + ((k.observations && k.observations.result_count != null) ? ` · ${Number(k.observations.result_count).toLocaleString()} printed results` : "")
+            + ((k.evidence_ids || []).length ? ` · ${k.evidence_ids.length} evidence id(s)` : "")
+            + `</li>`).join("") + `</ul>`);
+      }
+    } else {
+      parts.push(`<p class="muted" style="font-size:0.82rem">No keyword has passed independent verification yet.</p>`);
+    }
+
+    const copy = d.copy || {};
+    if ((qualified || []).length) {
+      parts.push(`<h3 style="margin:12px 0 6px;font-size:0.9rem">Copy-ready lists</h3>`);
+      parts.push(adsCopyBlock("Combined keyword list", copy.combined, "combined"));
+      parts.push(adsCopyBlock("Exact match", copy.exact, "exact"));
+      parts.push(adsCopyBlock("Phrase match", copy.phrase, "phrase"));
+      parts.push(adsCopyBlock("Broad match", copy.broad, "broad"));
+      // One copy-all control per opportunity group, too.
+      for (const cls of ["high", "medium", "low"]) {
+        if ((d.by_classification && d.by_classification[cls] || []).length) {
+          parts.push(adsCopyBlock(`${cls} opportunity group`, copy[`group_${cls}`], `group_${cls}`));
+        }
+      }
+    }
+    const groups = [];
+    for (const t of (d.competitor_asins || [])) groups.push(`competitor ASIN ${esc(t.value)} — ${esc(t.rationale)}`);
+    for (const t of (d.categories || [])) groups.push(`category ${esc(t.value)} — ${esc(t.rationale)}`);
+    for (const t of (d.negative_keywords || [])) groups.push(`negative ${esc(t.value)} — ${esc(t.rationale)}`);
+    if (groups.length) {
+      parts.push(`<h3 style="margin:12px 0 6px;font-size:0.9rem">Additional targeting</h3>`);
+      parts.push(`<ul class="muted" style="font-size:0.78rem;margin:4px 0 0 16px">`
+        + groups.slice(0, 60).map((g) => `<li>${g}</li>`).join("") + `</ul>`);
+    }
+    const rejected = d.rejected || [];
+    if (rejected.length) {
+      parts.push(`<h3 style="margin:12px 0 6px;font-size:0.9rem">Rejected keywords</h3>`);
+      parts.push(`<ul class="muted" style="font-size:0.78rem;margin:4px 0 0 16px">`
+        + rejected.slice(0, 40).map((k) => `<li>${esc(k.keyword)} — ${esc(k.rejection_reason)}</li>`).join("") + `</ul>`);
+    }
+    const honesty = d.honesty || {};
+    if (honesty.shortfall) {
+      parts.push(`<p class="muted" style="font-size:0.76rem;margin-top:8px">${esc(honesty.shortfall)}</p>`);
+    }
+    el.innerHTML = parts.join("");
+    el.querySelectorAll("button[data-copy]").forEach((b) => {
+      b.addEventListener("click", () => copyText(copy[b.dataset.copy], b.dataset.copy));
+    });
+  }
+
   function updateWsHead(s) {
     $("#ws-name").textContent = s.name || "—";
-    $("#ws-mode").textContent = ({ prompt: "Directed", keywords: "Seeded", auto: "Autonomous" })[s.mode] || s.mode;
+    $("#ws-mode").textContent = ({ prompt: "Directed", keywords: "Seeded", auto: "Autonomous", ads: "Amazon Ads" })[s.mode] || s.mode;
     // The header clock is LIVE: every server value re-anchors the ticker;
     // it never snaps the text — the durable counter only folds once per
     // model iteration, so writing it straight through froze the clock for
@@ -1990,6 +2122,8 @@
       b.classList.add("active");
       state.mode = b.dataset.mode;
       const wrap = $("#f-prompt-wrap"), ta = $("#ns-prompt");
+      const adsWrap = $("#f-ads-wrap");
+      if (adsWrap) adsWrap.classList.toggle("hidden", state.mode !== "ads");
       if (state.mode === "prompt") {
         wrap.classList.remove("hidden"); $("#ns-prompt-label").textContent = "Research brief";
         ta.placeholder = "e.g. Low-content journals for competitive swimmers recovering from injury…";
@@ -1998,11 +2132,17 @@
         wrap.classList.remove("hidden"); $("#ns-prompt-label").textContent = "Keywords, ideas, rough concepts";
         ta.placeholder = "grief journal, estate planner, first marathon…";
         ta.rows = 3;
+      } else if (state.mode === "ads") {
+        // The ASIN IS the brief; the textarea takes optional owner notes.
+        wrap.classList.remove("hidden"); $("#ns-prompt-label").textContent = "Notes for the agent (optional)";
+        ta.placeholder = "e.g. focus on UK marketplace; the book is a workbook, not a trade book…";
+        ta.rows = 2;
       } else {
         wrap.classList.add("hidden");
       }
       $("#ns-create-label").textContent =
-        state.mode === "auto" ? "Start Autonomous Discovery" : "Start Research";
+        state.mode === "auto" ? "Start Autonomous Discovery"
+          : state.mode === "ads" ? "Start Ads Research" : "Start Research";
     }));
 
     $("#ns-add-img").addEventListener("click", () => $("#ns-images").click());
@@ -2040,6 +2180,15 @@
     const prompt = $("#ns-prompt").value.trim();
     if (state.mode === "prompt" && !prompt) { toast("Enter a research brief first"); return; }
     if (state.mode === "keywords" && !prompt && !state.images.length) { toast("Add keywords or a reference image"); return; }
+    const asin = state.mode === "ads" ? ($("#ns-asin").value || "").trim() : "";
+    const minKeywords = state.mode === "ads" ? Number($("#ns-min-kw").value || 0) : 0;
+    if (state.mode === "ads") {
+      if (!asin) { toast("Enter the book's ASIN (or paste its Amazon URL)"); return; }
+      if (!Number.isFinite(minKeywords) || minKeywords < 1) {
+        toast("Set the minimum number of verified keywords (at least 1)");
+        return;
+      }
+    }
     btn.disabled = true;
     try {
       const { session } = await api("/api/sessions", {
@@ -2050,6 +2199,8 @@
           objective: $("#ns-objective").value.trim(),
           marketplaces: $("#ns-marketplaces").value.split(",").map((s) => s.trim()).filter(Boolean),
           has_images: state.images.length > 0,
+          asin,
+          min_keywords: minKeywords,
         }),
       });
       for (const f of state.images) {
@@ -2066,6 +2217,7 @@
       }
       state.images = []; renderImgThumbs();
       $("#ns-prompt").value = ""; $("#ns-objective").value = ""; $("#ns-marketplaces").value = "";
+      if ($("#ns-asin")) $("#ns-asin").value = "";
       await refreshSessions();
       await openSession(session.id, "research");
       sessionAction("start");
@@ -2909,6 +3061,18 @@
     $("#lv-toggle").addEventListener("click", toggleLiveView);
     $("#intel-refresh").addEventListener("click", () => {
       if (state.liveSessionId) void loadIntelligence(state.liveSessionId);
+    });
+    $("#ads-refresh").addEventListener("click", () => {
+      if (state.liveSessionId) void loadAds(state.liveSessionId);
+    });
+    $("#ads-download").addEventListener("click", async () => {
+      if (!state.liveSessionId) return;
+      try {
+        await downloadArtifact(
+          `/api/sessions/${state.liveSessionId}/ads/plan.md`,
+          `amazon-ads-${state.liveSessionId.slice(0, 8)}.md`,
+        );
+      } catch (e) { toast(e.message); }
     });
     $("#tb-record").addEventListener("click", toggleRecording);
     rbBind();

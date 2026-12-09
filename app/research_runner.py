@@ -60,6 +60,12 @@ from app.marketplace import (
     resolve_plan,
     select_auto,
 )
+from app.ads_manager import (
+    ADS_MODE,
+    AdsStore,
+    ads_brief,
+    ingest_reply as ingest_ads_reply,
+)
 from app.methodology import (
     EXTERNAL_ACTIONS,
     P1_DISCOVERY,
@@ -391,6 +397,7 @@ class ResearchRunner:
         thoughts: Any = None,
         memory: ResearchMemoryStore | None = None,
         live_session_id: str | None = None,
+        ads: AdsStore | None = None,
     ) -> None:
         self.db = db
         self.config = config
@@ -445,6 +452,9 @@ class ResearchRunner:
         # renders elapsed_seconds directly, so it must be folded in while the
         # run is actually running.
         self._elapsed_last: dict[str, float] = {}
+        # Amazon Ads Manager ledger (mode 'ads'): book profile, keywords,
+        # targets and the minimum-keyword enforcement state.
+        self.ads = ads or AdsStore(db)
         self.executor = executor or ActionExecutor(
             config,
             browser,
@@ -462,7 +472,14 @@ class ResearchRunner:
             ),
             _RunnerAuth(config, browser, browser_auth, LoginWindowStore(db)),
             events,
+            ads=self.ads,
         )
+        # An executor supplied by a caller still shares this run's ledger.
+        if getattr(self.executor, "ads", None) is None:
+            try:
+                self.executor.ads = self.ads
+            except Exception:
+                pass
         self._cancelled = False
         # Per-session all-time usage (prior runs merged on resume) — see
         # _record_model_usage.
@@ -1265,6 +1282,97 @@ class ResearchRunner:
 
 
     # ------------------------------------------------------------------ phases
+    # ------------------------------------------------------- Amazon Ads mode
+    def _ingest_ads(self, session_id: str, phase: str, content: dict[str, Any]) -> None:
+        """Record the ads findings a reply carries (never trust, always store)."""
+        try:
+            result = ingest_ads_reply(
+                self.ads, session_id, content or {}, phase=phase
+            )
+        except Exception as exc:
+            # A malformed ads field must never kill a research iteration.
+            self.errors.record(
+                session_id, scope="ads_ingest", severity="warning",
+                message=f"ads findings not recorded: {type(exc).__name__}: {exc}"[:300],
+                recoverable=True,
+            )
+            return
+        kw = result.get("keywords") or {}
+        if result.get("profile") or kw or result.get("targets") or result.get("exhausted"):
+            self.events.append(
+                session_id, level="info", actor="agent",
+                action="ads_findings_recorded",
+                detail={
+                    "phase": phase,
+                    "profile": bool(result.get("profile")),
+                    "keywords_added": kw.get("added", 0),
+                    "keywords_updated": kw.get("updated", 0),
+                    "keywords_qualified": kw.get("qualified", 0),
+                    "keywords_rejected": kw.get("rejected", 0),
+                    "targets": result.get("targets", 0),
+                    "exhausted": bool(result.get("exhausted")),
+                },
+            )
+
+    def _ads_note(self, session_id: str, session: Any) -> str:
+        """The run's own ads ledger, shown every iteration."""
+        minimum = int(getattr(session, "min_keywords", 0) or 0)
+        info = self.ads.qualification(session_id, minimum)
+        profile = self.ads.profile(session_id) or {}
+        qualified = self.ads.keywords(session_id, status="qualified")
+        rejected = self.ads.keywords(session_id, status="rejected")[:20]
+        parts: list[str] = [
+            f"book ASIN {getattr(session, 'book_asin', '') or '(unknown)'}; "
+            f"verified keywords {info['qualified']} of {info['minimum']} requested"
+            + (f" — {info['shortfall']} still owed" if info["shortfall"] else " — target met"),
+        ]
+        if profile.get("title"):
+            parts.append(
+                "book profile: "
+                + "; ".join(
+                    x for x in (
+                        profile.get("title"),
+                        profile.get("author") or "",
+                        profile.get("price") or "",
+                        ", ".join(str(c) for c in (profile.get("categories") or [])[:6]),
+                        (f"reviews {profile['reviews']}" if profile.get("reviews") else ""),
+                    ) if x
+                )
+            )
+        else:
+            parts.append(
+                "book profile: not recorded yet — open the ASIN and record it "
+                "with 'ads_book_profile'"
+            )
+        if qualified:
+            parts.append(
+                "already verified (do not re-verify): "
+                + "; ".join(
+                    f"{k.keyword} ({k.classification}, {k.score:.2f})"
+                    for k in qualified
+                )
+            )
+        if rejected:
+            parts.append(
+                "rejected (do not re-submit without new evidence): "
+                + "; ".join(f"{k.keyword} — {k.rejection_reason}" for k in rejected)
+            )
+        if info["exhausted"]:
+            parts.append(
+                "discovery exhaustion recorded: "
+                + (info["exhaustion_note"] or "no note given")
+                + " — the minimum will be reported as an honest shortfall"
+            )
+        else:
+            parts.append(
+                "To keep going: discover more keywords (autocomplete, competitor "
+                "books, titles/subtitles/descriptions, related searches, result "
+                "pages), verify each one on its own, and record it with "
+                "'ads_keywords' or 'ads_verify_keyword'. If you have genuinely "
+                "exhausted the sources, say so with 'ads_exhausted' and a note"
+            )
+        return " | ".join(parts)
+
     async def _run_phase(
         self,
         session_id: str,
@@ -1410,7 +1518,19 @@ class ResearchRunner:
             # Vision ground truth: fetch the newest browser screenshot before
             # building the prompt (the prompt notes whether one is attached).
             screenshot_png = self._latest_screenshot()
-            system = build_system_prompt(phase, continuation=continuation)
+            ads_run = getattr(session, "mode", "") == ADS_MODE
+            system = build_system_prompt(
+                phase,
+                continuation=continuation,
+                ads=(
+                    ads_brief(
+                        asin=getattr(session, "book_asin", "") or "",
+                        minimum=int(getattr(session, "min_keywords", 0) or 0),
+                        marketplace="",
+                    )
+                    if ads_run else ""
+                ),
+            )
             user = build_user_prompt(
                 phase,
                 mode=session.mode,
@@ -1467,6 +1587,7 @@ class ResearchRunner:
                     session_started=session_started,
                     continuation=continuation,
                 ),
+                ads_note=(self._ads_note(session_id, session) if ads_run else ""),
             )
             model_calls += 1
             self._bump_model_calls(session_id)
@@ -1624,6 +1745,12 @@ class ResearchRunner:
             self._capture_memory(session_id, phase, reply.content)
             # Durable per-run token/cost accounting (exposed on the session).
             self._record_model_usage(session_id, reply)
+            # Amazon Ads Manager: store whatever ads findings this reply
+            # carries, from ANY phase, before its actions run. The model is a
+            # researcher, not a form: an unexpected but useful key is still
+            # recorded rather than thrown away.
+            if getattr(session, "mode", "") == ADS_MODE:
+                self._ingest_ads(session_id, phase, reply.content)
             if reply.elapsed_seconds and reply.elapsed_seconds >= 150:
                 self.events.append(
                     session_id, level="info", actor="agent",
@@ -1902,10 +2029,30 @@ class ResearchRunner:
             # ceiling is recorded durably so the report can show the session
             # stopped on its own rather than on a fabricated number.
             depth_ceiling = stall >= STALL_LIMIT and declared_floors_met
+            # Amazon Ads Manager: the phase may not close while the owner's
+            # minimum is unmet and discovery has not been reported exhausted.
+            # The anti-stall ceiling still applies, so a genuinely exhausted
+            # market is not a deadlock — it is an honest shortfall.
+            ads_gate_ok = True
+            if getattr(session, "mode", "") == ADS_MODE:
+                minimum = int(getattr(session, "min_keywords", 0) or 0)
+                ads_gate_ok = self.ads.minimum_satisfied(session_id, minimum)
+                if not ads_gate_ok:
+                    info = self.ads.qualification(session_id, minimum)
+                    self.events.append(
+                        session_id, level="info", actor="agent",
+                        action="ads_minimum_pending",
+                        detail={
+                            "phase": phase, "minimum": minimum,
+                            "qualified": info["qualified"],
+                            "shortfall": info["shortfall"],
+                        },
+                    )
             gates_ok = (
                 declared_floors_met
                 and not exploring
                 and depth_satisfied
+                and ads_gate_ok
             )
             if gates_ok or depth_ceiling:
                 if depth_ceiling and not gates_ok:

@@ -19,7 +19,7 @@ from pathlib import Path
 
 from app.config import Config, get_config
 
-_SCHEMA_VERSION = 12
+_SCHEMA_VERSION = 13
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -62,7 +62,10 @@ CREATE TABLE IF NOT EXISTS research_sessions (
     error TEXT,
     resume_count INTEGER NOT NULL DEFAULT 0,
     parent_session_id TEXT,
-    user_id INTEGER NOT NULL DEFAULT 1
+    user_id INTEGER NOT NULL DEFAULT 1,
+    -- Amazon Ads Manager runs: the one book and the owner's keyword target.
+    book_asin TEXT NOT NULL DEFAULT '',
+    min_keywords INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON research_sessions(user_id, created_at);
 
@@ -618,6 +621,80 @@ CREATE TABLE IF NOT EXISTS opportunity_scores (
     UNIQUE (session_id, candidate_id)
 );
 CREATE INDEX IF NOT EXISTS idx_scores_session ON opportunity_scores(session_id, composite);
+
+-- ------------------------------------------------------------------ v13
+-- Amazon Ads Manager (the fourth research mode). One book profile per run,
+-- one row per distinct keyword (deduplicated by normalised keyword +
+-- marketplace), the advertising targets, and the run's enforcement state.
+CREATE TABLE IF NOT EXISTS ads_book_profiles (
+    session_id TEXT PRIMARY KEY REFERENCES research_sessions(id),
+    asin TEXT NOT NULL DEFAULT '',
+    marketplace TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    subtitle TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    price TEXT NOT NULL DEFAULT '',
+    formats TEXT NOT NULL DEFAULT '[]',
+    categories TEXT NOT NULL DEFAULT '[]',
+    bsr TEXT NOT NULL DEFAULT '[]',
+    reviews TEXT NOT NULL DEFAULT '[]',
+    description TEXT NOT NULL DEFAULT '',
+    positioning TEXT NOT NULL DEFAULT '',
+    cover_url TEXT NOT NULL DEFAULT '',
+    profile TEXT NOT NULL DEFAULT '{}',
+    evidence_ids TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ads_keywords (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES research_sessions(id),
+    keyword TEXT NOT NULL,
+    keyword_key TEXT NOT NULL,
+    marketplace TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'discovered',
+    classification TEXT NOT NULL DEFAULT 'avoid',
+    score REAL NOT NULL DEFAULT 0.0,
+    relevance REAL,
+    intent REAL,
+    competition REAL,
+    review_competition REAL,
+    bsr_strength REAL,
+    opportunity REAL,
+    match_types TEXT NOT NULL DEFAULT '[]',
+    rejection_reason TEXT NOT NULL DEFAULT '',
+    origin TEXT NOT NULL DEFAULT '',
+    evidence_ids TEXT NOT NULL DEFAULT '[]',
+    observations TEXT NOT NULL DEFAULT '{}',
+    notes TEXT NOT NULL DEFAULT '[]',
+    first_seen TEXT NOT NULL,
+    last_verified TEXT NOT NULL,
+    raw TEXT NOT NULL DEFAULT '{}',
+    phase TEXT NOT NULL DEFAULT '',
+    UNIQUE (session_id, keyword_key, marketplace)
+);
+CREATE INDEX IF NOT EXISTS idx_ads_kw_session ON ads_keywords(session_id, status, score);
+
+CREATE TABLE IF NOT EXISTS ads_targets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES research_sessions(id),
+    kind TEXT NOT NULL,
+    value TEXT NOT NULL,
+    rationale TEXT NOT NULL DEFAULT '',
+    confidence REAL NOT NULL DEFAULT 0.0,
+    evidence_ids TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    UNIQUE (session_id, kind, value)
+);
+CREATE INDEX IF NOT EXISTS idx_ads_targets_session ON ads_targets(session_id, kind);
+
+CREATE TABLE IF NOT EXISTS ads_state (
+    session_id TEXT PRIMARY KEY REFERENCES research_sessions(id),
+    exhausted INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -748,6 +825,16 @@ class Database:
                 if scols and "user_id" not in scols:
                     conn.execute(
                         "ALTER TABLE research_sessions ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1"
+                    )
+                # v12->v13: Amazon Ads Manager runs carry the book and the
+                # owner's minimum keyword target on the session itself.
+                if scols and "book_asin" not in scols:
+                    conn.execute(
+                        "ALTER TABLE research_sessions ADD COLUMN book_asin TEXT NOT NULL DEFAULT ''"
+                    )
+                if scols and "min_keywords" not in scols:
+                    conn.execute(
+                        "ALTER TABLE research_sessions ADD COLUMN min_keywords INTEGER NOT NULL DEFAULT 0"
                     )
                 # v10->v11: conversations became first-class (a run can have many),
                 # so messages carry the thread they belong to. Existing report

@@ -203,6 +203,27 @@ quality gate or the verification engine.
 | `OPEN_RESEARCH_MAX_CHARS` | no | `12000` | Readable text captured from an open page (headings, links, tables and numbers are captured alongside) |
 | `MAX_ACTIONS_PER_REPLY` | no | `0` (no ceiling) | Optional per-iteration action ceiling. `0` lets the researcher take as many moves in one reply as the work needs; anything outside the phase's usual list must carry a `purpose` to run at all |
 
+## Amazon Ads Manager (fourth mode)
+
+Mode `ads` takes a book ASIN plus a minimum number of independently verified
+keywords. It runs the same nine-stage pipeline, keeps its own durable ledger
+(book profile, keyword rows, advertising targets, enforcement state) and adds
+five action verbs (`ads_profile_book`, `ads_verify_keyword`, `ads_keywords`,
+`ads_target`, `ads_exhausted`) to every phase's baseline. The AI may still
+invent any other action that contributes to the research.
+
+| Variable | Required | Default | Meaning |
+|---|---|---|---|
+| `ADS_DEFAULT_MIN_KEYWORDS` | no | `25` | Keyword minimum used only when the dashboard sends none. The owner's own value always wins |
+| `ADS_MAX_SEARCHES_PER_KEYWORD` | no | `3` | Safe browser-operation limit: search pages one keyword verification may open before the executor asks for another source. `0` = no limit (an explicit owner choice) |
+| `ADS_MAX_KEYWORDS_PER_REPLY` | no | `0` (no ceiling) | Optional cap on keyword records accepted from one reply. `0` lets a reply carry the whole verified batch |
+| `MODE_ITERATIONS_ads` | no | profile shape | Optional nine-integer per-phase shape for the ads mode, same syntax as the other modes (`22:16:30:24:26:16:16:24:12`) |
+
+No setting changes the verification standard: a keyword still needs captured
+evidence, a relevance judgement, a buyer-intent judgement and a computed
+score to be qualified, and the minimum is never met by inventing search
+volume.
+
 ## Browser infrastructure (Stage 2)
 
 | Variable | Required | Default | Purpose |

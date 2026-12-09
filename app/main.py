@@ -9,6 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.ads_manager import AdsStore
 from app.agent import AgentStateStore
 from app.amazon_auth import AmazonAuthManager
 from app.artifacts import ArtifactStore
@@ -49,6 +50,7 @@ from app.research_data import (
     VerificationStore,
 )
 from app.research_memory import ResearchMemoryStore
+from app.routes import ads as ads_routes
 from app.routes import auth as auth_routes
 from app.routes import browser as browser_routes
 from app.routes import intelligence as intelligence_routes
@@ -150,6 +152,9 @@ def create_app() -> FastAPI:
         # watchlist, shared across every research run of this owner.
         app.state.history = HistoryStore(db)
         app.state.watchlist = WatchlistStore(db)
+        # Amazon Ads Manager (the fourth mode): the book profile, keyword
+        # ledger, advertising targets and minimum enforcement state.
+        app.state.ads = AdsStore(db)
         app.state.artifacts = ArtifactStore(db, config)
         app.state.uploads = UploadStore(db, config)
         app.state.reports = ReportStore(db, config)
@@ -342,6 +347,7 @@ def create_app() -> FastAPI:
     app.include_router(relay_routes.router)
     app.include_router(owner_routes.router)
     app.include_router(intelligence_routes.router)
+    app.include_router(ads_routes.router)
 
     @app.exception_handler(AuthError)
     async def auth_error_handler(_: Request, exc: AuthError) -> JSONResponse:

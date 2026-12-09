@@ -26,7 +26,7 @@ Depth priority (enforced in prompts and budget policy):
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from app.record_edits import RECORD_ACTIONS
@@ -189,6 +189,23 @@ MODE_PROFILES: dict[str, ModeBudgetProfile] = {
             P6_GAP: 14,
             P7_CROSS_MARKET: 14,
             P8_ADVERSARIAL: 22,
+            P9_SYNTHESIS: 12,
+        },
+    ),
+    "ads": ModeBudgetProfile(
+        mode="ads",
+        extra_calls=40,
+        # Keyword-led: discovery/competition/demand carry the depth, because
+        # every keyword must be measured and judged on its own page.
+        iterations={
+            P1_DISCOVERY: 22,
+            P2_NICHING: 16,
+            P3_COMPETITION: 30,
+            P4_CONSUMER: 24,
+            P5_DEMAND: 26,
+            P6_GAP: 16,
+            P7_CROSS_MARKET: 16,
+            P8_ADVERSARIAL: 24,
             P9_SYNTHESIS: 12,
         },
     ),
@@ -596,6 +613,26 @@ SPECS: dict[str, PhaseSpec] = {
         ),
     ),
 }
+
+
+# Amazon Ads Manager verbs (the fourth mode). They are part of every phase's
+# baseline: a book profile or a verified keyword is useful wherever it is
+# found, and the nine-stage pipeline is shared by all four modes. The lists
+# stay a baseline — the model may still invent an action with a `purpose`.
+ADS_ACTIONS: tuple[str, ...] = (
+    "ads_profile_book",   # open the submitted ASIN and record its profile
+    "ads_verify_keyword", # search ONE keyword and measure it on its own
+    "ads_keywords",       # record keyword verifications made from captures
+    "ads_target",         # competitor ASIN / category / negative keyword
+    "ads_exhausted",      # honestly report that the sources are exhausted
+)
+
+# Widen every phase's baseline with the ads verbs (no phase loses an action).
+for _ads_phase, _ads_spec in list(SPECS.items()):
+    SPECS[_ads_phase] = replace(
+        _ads_spec,
+        allowed_actions=tuple(_ads_spec.allowed_actions) + ADS_ACTIONS,
+    )
 
 
 # --------------------------------------------------------------------------- #

@@ -77,6 +77,7 @@ class RunnerRegistry:
             live_view=getattr(st, "live_view", None),
             thoughts=getattr(st, "thoughts", None),
             live_session_id=session_id,
+            ads=getattr(st, "ads", None),
         )
 
     # ------------------------------------------------------------------ spawn

@@ -9,6 +9,8 @@ Modes:
 - `prompt`    : owner gave a detailed research prompt
 - `keywords`  : owner gave keywords / rough concepts
 - `auto`      : no topic at all — agent autonomously discovers niches
+- `ads`       : Amazon Ads Manager — one book ASIN plus a minimum number of
+                 independently verified advertising keywords
 
 Inputs: text and/or images, with optional marketplace restrictions.
 """
@@ -48,6 +50,8 @@ PHASES = (
 MODE_PROMPT = "prompt"
 MODE_KEYWORDS = "keywords"
 MODE_AUTO = "auto"
+MODE_ADS = "ads"
+MODES = (MODE_PROMPT, MODE_KEYWORDS, MODE_AUTO, MODE_ADS)
 
 
 @dataclass
@@ -71,6 +75,10 @@ class Session:
     user_id: int = 1
     # The session this run continues (a follow-up). None for a first run.
     parent_session_id: str | None = None
+    # Amazon Ads Manager inputs (mode 'ads' only): the book under study and
+    # the owner's minimum number of verified keywords.
+    book_asin: str = ""
+    min_keywords: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -91,6 +99,8 @@ class Session:
             "resume_count": self.resume_count,
             "user_id": self.user_id,
             "parent_session_id": self.parent_session_id,
+            "book_asin": self.book_asin,
+            "min_keywords": self.min_keywords,
         }
 
 
@@ -99,6 +109,8 @@ def generate_session_name(objective: str, mode: str) -> str:
     stamp = utc_now_compact()
     if mode == MODE_AUTO:
         base = "Autonomous Market Sweep"
+    elif mode == MODE_ADS:
+        base = "Amazon Ads keyword plan"
     elif objective.strip():
         words = " ".join(objective.strip().split())[:60]
         base = words
@@ -139,8 +151,10 @@ class SessionStore:
         name: str | None = None,
         parent_session_id: str | None = None,
         user_id: int = 1,
+        book_asin: str = "",
+        min_keywords: int = 0,
     ) -> Session:
-        if mode not in (MODE_PROMPT, MODE_KEYWORDS, MODE_AUTO):
+        if mode not in MODES:
             raise SessionError(f"invalid mode {mode!r}")
         if mode == MODE_PROMPT and not prompt.strip():
             raise SessionError("mode 'prompt' requires non-empty prompt text")
@@ -148,6 +162,34 @@ class SessionStore:
             raise SessionError("mode 'keywords' requires text or images")
         if mode == MODE_AUTO and prompt.strip():
             raise SessionError("mode 'auto' must not include a prompt; use 'keywords' or 'prompt'")
+        # Amazon Ads Manager: one real book and a countable keyword target.
+        # The ASIN is validated here (not in the route) so every caller goes
+        # through the same rule.
+        asin = ""
+        minimum = 0
+        if mode == MODE_ADS:
+            from app.ads_manager import parse_asin
+
+            asin = parse_asin(book_asin)
+            if not asin:
+                raise SessionError(
+                    "mode 'ads' requires a valid 10-character Amazon ASIN "
+                    "(or a product URL that contains one)"
+                )
+            try:
+                minimum = int(min_keywords)
+            except (TypeError, ValueError):
+                minimum = 0
+            if minimum < 1:
+                raise SessionError(
+                    "mode 'ads' requires min_keywords >= 1 — the number of "
+                    "verified keywords the run must reach"
+                )
+            # The ASIN IS the brief; optional owner notes stay in `prompt`.
+            objective = objective.strip() or (
+                f"Amazon Ads keyword plan for ASIN {asin}"
+                f" — minimum {minimum} verified keyword(s)"
+            )
 
         with self.db.tx() as conn:
             # The cap is PER USER: one account's long runs must never stop
@@ -169,8 +211,8 @@ class SessionStore:
                 INSERT INTO research_sessions
                     (id, name, status, mode, prompt, objective, marketplaces,
                      phase, progress, created_at, updated_at, last_activity_at,
-                     parent_session_id, user_id)
-                VALUES (?, ?, 'draft', ?, ?, ?, ?, 'initializing', 0.0, ?, ?, ?, ?, ?)
+                     parent_session_id, user_id, book_asin, min_keywords)
+                VALUES (?, ?, 'draft', ?, ?, ?, ?, 'initializing', 0.0, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -184,6 +226,8 @@ class SessionStore:
                     now,
                     parent_session_id,
                     int(user_id),
+                    asin,
+                    minimum,
                 ),
             )
         return self.get(session_id)  # type: ignore[return-value]
@@ -397,6 +441,8 @@ class SessionStore:
             resume_count=row["resume_count"],
             user_id=int(_row_optional(row, "user_id") or 1),
             parent_session_id=_row_optional(row, "parent_session_id"),
+            book_asin=str(_row_optional(row, "book_asin") or ""),
+            min_keywords=int(_row_optional(row, "min_keywords") or 0),
         )
 
 

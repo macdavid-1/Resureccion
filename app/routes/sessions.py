@@ -28,7 +28,7 @@ class SendMessageRequest(BaseModel):
 
 
 class CreateSessionRequest(BaseModel):
-    mode: str = Field(description="prompt | keywords | auto")
+    mode: str = Field(description="prompt | keywords | auto | ads")
     prompt: str = ""
     objective: str = ""
     marketplaces: list[str] = Field(default_factory=list)
@@ -36,6 +36,10 @@ class CreateSessionRequest(BaseModel):
     # creation, so it must declare intent up front or the store rejects a
     # blank 'keywords' brief before the uploads land.
     has_images: bool = False
+    # Amazon Ads Manager (mode 'ads'): the book under study and the minimum
+    # number of independently verified keywords.
+    asin: str = Field(default="", description="Amazon book ASIN (mode 'ads')")
+    min_keywords: int = Field(default=0, ge=0, description="Verified keyword minimum")
 
 
 class UpdateSessionRequest(BaseModel):
@@ -71,6 +75,8 @@ async def create_session(body: CreateSessionRequest, request: Request) -> dict:
             marketplaces=body.marketplaces,
             has_images=body.has_images,
             user_id=identity.user_id,
+            book_asin=body.asin,
+            min_keywords=body.min_keywords,
         )
         st.agent.initialize(s.id)
         st.browser.ensure(s.id)
