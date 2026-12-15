@@ -1621,6 +1621,23 @@ def _trace(outputs: dict[str, Any]) -> list[dict[str, Any]]:
             "outputs": keys,
             "completed": bool(keys) and any(bool(v) for v in out.values()),
         })
+    # Model-invented phases run in addition to the nine prescribed ones and
+    # are reported as their own rows, never in place of a prescribed phase.
+    for key, out in (outputs or {}).items():
+        if key in PHASE_ORDER or not out:
+            continue
+        keys = sorted(out.keys()) if isinstance(out, dict) else []
+        meta = out.get("_phase") if isinstance(out, dict) else None
+        title = (
+            str(meta.get("title")) if isinstance(meta, dict) and meta.get("title")
+            else str(key)
+        )
+        rows.append({
+            "phase": key,
+            "title": title,
+            "outputs": keys,
+            "completed": bool(keys) and any(bool(v) for v in out.values()),
+        })
     return rows
 
 

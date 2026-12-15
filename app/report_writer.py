@@ -375,9 +375,14 @@ def build_report_context(
     phases: list[dict[str, Any]] = []
     for phase, output in (phase_outputs or {}).items():
         if output:
+            title = PHASE_TITLES.get(str(phase))
+            if not title and isinstance(output, dict):
+                meta = output.get("_phase")
+                if isinstance(meta, dict) and meta.get("title"):
+                    title = str(meta["title"])
             phases.append({
                 "phase": phase,
-                "title": PHASE_TITLES.get(str(phase), str(phase)),
+                "title": title or str(phase),
                 "output": _compact(output),
             })
     note_rows = []

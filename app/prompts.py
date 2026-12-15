@@ -33,6 +33,7 @@ from app.methodology import (
     PHASES_ALLOWING_EXTERNAL as EXTERNAL_PHASES,
 )
 from app.research_memory import render_memory
+from app.research_skills import render_skills as render_saved_skills
 
 
 def _compact(value: Any, limit: int = 0) -> str:
@@ -157,10 +158,71 @@ def continuation_phase_note(phase: str) -> str:
     return ""
 
 
+INVENTED_PHASE_INSTRUCTION = (
+    "- INVENTED PHASES — when the prescribed phases do not cover a step your "
+    "reasoning needs and that step positively contributes to the research, "
+    "you may invent a phase of your own: name it and say what it does. In a "
+    "COMMIT-shaped reply (no 'actions') add the optional key "
+    "\"invent_phase\": {\"name\": \"<short phase name>\", \"purpose\": \"<what "
+    "it adds and why the prescribed phases do not cover it>\", \"guidance\": "
+    "\"<what you will do in it>\", \"output_fields\": [\"<primary field>\", ...]}. "
+    "The runner runs that phase for you right away (it may use any action, may "
+    "browse, and commits its own findings under the fields you name), keeps "
+    "its output with the record, then returns you to the phase you are in — "
+    "which stays open. Nothing is dropped: the nine prescribed phases still "
+    "all run in full, every output contract still applies, and every claim "
+    "still needs captured evidence ids. An invented phase is for work the "
+    "method does not name, never a way to skip a prescribed phase. You may "
+    "invent another phase from inside one when it is genuinely needed (the "
+    "nesting is bounded)."
+)
+
+BETTER_APPROACH_INSTRUCTION = (
+    "- BETTER APPROACH — these instructions describe the default way to do "
+    "each part of the research. When your own reasoning finds a genuinely "
+    "better way to do ONE particular part and it is necessary, you are "
+    "allowed to take it — do not stay restricted to the prescribed method "
+    "when it would produce a worse result. Declare it on any reply with the "
+    "optional key \"better_approach\": {\"part\": \"<which part of the "
+    "research>\", \"approach\": \"<the better way you will use>\", \"why\": "
+    "\"<the reason it is necessary and better>\"}. The runner records it, "
+    "shows it to the owner, and keeps it in every later prompt of this run so "
+    "you stay consistent with it. The limit is absolute: you may improve HOW "
+    "a part is done, but you may NOT DROP any part — every prescribed phase "
+    "still runs, every required output field is still emitted, every claim "
+    "still needs captured evidence ids, and no figure may be invented. When "
+    "an improved method proves clearly better than the default, save it as a "
+    "skill (action 'save_skill') for future research sessions."
+)
+
+SKILLS_INSTRUCTION = (
+    "- SAVED SKILLS — when a method you used proves clearly better than the "
+    "default, save it for future research sessions with the action "
+    "{\"action\": \"save_skill\", \"args\": {\"name\": \"<short name>\", "
+    "\"when_to_use\": \"<which phase or situation>\", \"description\": "
+    "\"<what the method is and why it is better>\", \"steps\": [\"…\", …], "
+    "\"evidence\": \"<the measured result that proved it better>\"}}. Save "
+    "only a method you actually used and proved in this run, never a guess. "
+    "Saved skills are shown to you on every step of later runs as working "
+    "methods you may use. Re-saving an existing name updates it. A skill is "
+    "never a rule: it never removes a phase, a required output field or an "
+    "evidence gate."
+)
+
+
 def build_system_prompt(
-    phase: str, *, continuation: bool = False, ads: str = ""
+    phase: str,
+    *,
+    continuation: bool = False,
+    ads: str = "",
+    spec=None,
+    title: str | None = None,
+    invented: bool = False,
+    approach_note: str = "",
+    skills: list[Any] | None = None,
 ) -> str:
-    spec = SPECS[phase]
+    spec = spec or SPECS[phase]
+    phase_title = title or PHASE_TITLES.get(phase, phase)
     return (
         owner_precedence_block()
         + "\n"
@@ -170,7 +232,7 @@ def build_system_prompt(
         "research agent. You work inside a deterministic research SYSTEM — the "
         "methodology is the discipline that keeps every run auditable, not a "
         "cage around your thinking. You are now in "
-        f"{PHASE_TITLES[phase]}.\n\n"
+        f"{phase_title}.\n\n"
         "METHODOLOGY LAW:\n"
         f"- {depth_priority_text()}\n"
         "- HARD RULES — these outrank everything else in this prompt, "
@@ -337,8 +399,23 @@ def build_system_prompt(
         "are never re-verified, rejected niches stay rejected, and every "
         "phase's analysis so far travels with you as PRIOR PHASE DECISIONS. "
         "Do not use it to skip verification or to dodge a phase whose input "
-        "you still owe.\n\n"
-        "PHASE CONTRACT — usual actions for this phase (a baseline, not a "
+        "you still owe.\n"
+        + (INVENTED_PHASE_INSTRUCTION + "\n" if not invented else
+           "- INVENTED PHASE: you are IN a phase you invented. Do the work you "
+           "defined for it, commit its output fields with evidence ids, then "
+           "commit (no 'actions') to return to the phase that was open. The "
+           "prescribed phases still all run in full afterwards.\n")
+        + BETTER_APPROACH_INSTRUCTION + "\n"
+        + SKILLS_INSTRUCTION + "\n"
+        + (approach_note.strip() + "\n" if approach_note.strip() else "")
+        + (
+            "\nSAVED SKILLS from earlier research (working methods that proved "
+            "better than the default — use one where it fits, and remember a "
+            "skill never removes a phase, a required field or an evidence "
+            "gate):\n" + render_saved_skills(skills) + "\n"
+            if render_saved_skills(skills) else ""
+        )
+        + "\nPHASE CONTRACT — usual actions for this phase (a baseline, not a "
         f"ceiling): {', '.join(spec.allowed_actions)}.\n"
         + OPEN_RESEARCH_INSTRUCTION + "\n"
         + (
@@ -357,7 +434,8 @@ def build_system_prompt(
             if phase in EXTERNAL_PHASES else ""
         )
         + f"Required output JSON fields: {', '.join(spec.output_contract)}. "
-        "Optional keys: 'actions', 'activity_note', 'goto_phase', 'notes', "
+        "Optional keys: 'actions', 'activity_note', 'goto_phase', "
+        "'invent_phase', 'better_approach', 'notes', "
         "'memory' (your long-running memory entry for this step).\n"
         f"Phase guidance: {spec.guidance}"
         + (
@@ -396,8 +474,11 @@ def build_user_prompt(
     brief_limit: int = 0,
     memory_entries: list[Any] | None = None,
     ads_note: str = "",
+    spec: Any = None,
+    title: str | None = None,
 ) -> str:
-    spec = SPECS[phase]
+    spec = spec or SPECS[phase]
+    phase_title = title or PHASE_TITLES.get(phase, phase)
     parts: list[str] = []
 
     # --- session brief -----------------------------------------------------
@@ -584,7 +665,7 @@ def build_user_prompt(
             "re-run a search the record already measured."
         )
     else:
-        parts.append(f"\nTASK ({PHASE_TITLES[phase]}):\n{spec.guidance}")
+        parts.append(f"\nTASK ({phase_title}):\n{spec.guidance}")
 
     # --- opportunity contract + candidate links (synthesis only) ------------
     # A dossier missing any contract field is DISCARDED by the deterministic
@@ -706,14 +787,22 @@ def build_user_prompt(
         # the whole allowance, so synthesis never saw the demand verdicts,
         # gap analyses and adversarial verdicts that decide what may ship.
         chunks: list[str] = []
-        for key in PHASE_ORDER:
+        ordered_keys = list(PHASE_ORDER) + [
+            k for k in (prior_phase_outputs or {}) if k not in PHASE_TITLES
+        ]
+        for key in ordered_keys:
             out = (prior_phase_outputs or {}).get(key)
             if not out:
                 continue
             # Each phase gets its own budget, and the TOTAL is uncapped: this
             # is the model's own prior analysis, and condensing it is what
             # made later phases reason from a summary of their own work.
-            chunks.append(f"[{PHASE_TITLES.get(key, key)}] " + _compact(out))
+            label = PHASE_TITLES.get(key, key)
+            if key not in PHASE_TITLES and isinstance(out, dict):
+                meta = out.get("_phase")
+                if isinstance(meta, dict) and meta.get("title"):
+                    label = str(meta["title"])
+            chunks.append(f"[{label}] " + _compact(out))
         if chunks:
             parts.append("\nPRIOR PHASE DECISIONS: " + "\n".join(chunks))
 

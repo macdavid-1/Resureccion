@@ -19,7 +19,7 @@ from pathlib import Path
 
 from app.config import Config, get_config
 
-_SCHEMA_VERSION = 13
+_SCHEMA_VERSION = 14
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -138,6 +138,25 @@ CREATE TABLE IF NOT EXISTS research_memory (
     text TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_memory_session ON research_memory(session_id, id);
+
+-- Proven research methods the model saved for later sessions ('save_skill').
+-- Cross-session on purpose: a method that beat the default in one run is
+-- offered to the model on every step of every later run. It is a suggestion,
+-- never a rule: no phase, output field or evidence gate is ever removed.
+CREATE TABLE IF NOT EXISTS research_skills (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    name_key TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    when_to_use TEXT NOT NULL DEFAULT '',
+    steps TEXT NOT NULL DEFAULT '[]',
+    evidence TEXT NOT NULL DEFAULT '',
+    phase TEXT NOT NULL DEFAULT '',
+    origin_session_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_skills_updated ON research_skills(updated_at);
 
 CREATE TABLE IF NOT EXISTS evidence (
     id TEXT PRIMARY KEY,

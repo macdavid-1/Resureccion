@@ -26,11 +26,13 @@ Depth priority (enforced in prompts and budget policy):
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from typing import Any
 
 from app.record_edits import RECORD_ACTIONS
 from app.research_memory import MEMORY_ACTIONS
+from app.research_skills import SKILL_ACTIONS
 
 # --------------------------------------------------------------------------- #
 # Phases
@@ -627,12 +629,143 @@ ADS_ACTIONS: tuple[str, ...] = (
     "ads_exhausted",      # honestly report that the sources are exhausted
 )
 
-# Widen every phase's baseline with the ads verbs (no phase loses an action).
+# Widen every phase's baseline with the ads verbs and the skill verb (no
+# phase loses an action). `save_skill` is available everywhere: the proof that
+# a method is better can appear in any phase.
 for _ads_phase, _ads_spec in list(SPECS.items()):
     SPECS[_ads_phase] = replace(
         _ads_spec,
-        allowed_actions=tuple(_ads_spec.allowed_actions) + ADS_ACTIONS,
+        allowed_actions=(
+            tuple(_ads_spec.allowed_actions) + ADS_ACTIONS + SKILL_ACTIONS
+        ),
     )
+
+
+# --------------------------------------------------------------------------- #
+# Model-invented phases
+# ---------------------------------------------------------------------------
+
+# Prefix of a phase key the model invents at runtime. Invented phases run ON
+# TOP of the nine prescribed phases and never replace one: the methodology
+# still completes P1..P9, all output contracts and gates still apply, and the
+# invented phase's output travels with the record into later phases and the
+# report.
+INVENTED_PHASE_PREFIX = "invented:"
+
+# Every action any prescribed phase allows — an invented phase is not
+# restricted to one phase's baseline, because the model invented it precisely
+# because the work did not fit one.
+ALL_BASELINE_ACTIONS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        action
+        for key in PHASE_ORDER
+        for action in SPECS[key].allowed_actions
+    )
+)
+
+# The maximum nesting of invented phases (an invented phase may itself
+# invent one, within reason) — protects against an unbounded spiral.
+MAX_INVENTED_PHASE_DEPTH = 3
+
+
+def invented_phase_key(name: str) -> str:
+    """Stable, readable key for a model-invented phase name."""
+    slug = re.sub(r"[^a-z0-9]+", "_", str(name or "").lower()).strip("_")
+    slug = slug[:48] or "custom"
+    return f"{INVENTED_PHASE_PREFIX}{slug}"
+
+
+def invented_phase_spec(
+    *,
+    name: str,
+    purpose: str = "",
+    guidance: str = "",
+    output_fields: list[str] | None = None,
+    parent_phase: str = "",
+) -> PhaseSpec:
+    """A PhaseSpec for a phase the model invented for this run.
+
+    It carries the same audit rails as every prescribed phase (an output
+    contract, a commit step, evidence-linked findings) but no fixed iteration
+    cap and no minimum output floor: the model may legitimately conclude the
+    invented phase found nothing.
+    """
+    fields = [
+        str(f).strip() for f in (output_fields or [])
+        if str(f).strip()
+    ][:12]
+    if not fields:
+        fields = ["findings"]
+    primary = fields[0]
+    if primary in {"actions", "activity_note", "goto_phase", "notes", "memory"}:
+        primary = "findings"
+        if primary not in fields:
+            fields = [primary] + fields
+    body = str(purpose or "").strip()
+    tail = str(guidance or "").strip()
+    text = (
+        f"This is a phase YOU invented at runtime: '{name}'. "
+        f"It exists because your own reasoning judged that this research "
+        f"needed a step the prescribed phases do not cover. "
+        f"Purpose: {body or '(not stated)'}. "
+        "It must add evidence-backed value; it never replaces or shortens any "
+        "of the nine prescribed phases, which still run in full. "
+        + (f"Your instructions for this phase: {tail}" if tail else "")
+    ).strip()
+    return PhaseSpec(
+        key=invented_phase_key(name),
+        agent_states=("exploring", "analyzing", "observing"),
+        max_iterations=0,
+        min_evidence=0,
+        consumes=(),
+        produces=(),
+        allowed_actions=ALL_BASELINE_ACTIONS,
+        output_contract=tuple(fields),
+        min_output_items=0,
+        guidance=text,
+    )
+
+
+def normalize_invented_phase(raw: Any) -> dict[str, Any]:
+    """Validate the model's `invent_phase` request; raise ValueError if unusable."""
+    if isinstance(raw, str):
+        raw = {"name": raw}
+    if not isinstance(raw, dict):
+        raise ValueError(
+            "invent_phase must be an object with 'name' and optional "
+            "'purpose', 'guidance', 'output_fields'"
+        )
+    name = " ".join(str(raw.get("name") or raw.get("phase") or "").split())
+    if not name:
+        raise ValueError("invent_phase needs a non-empty 'name'")
+    if len(name) > 120:
+        raise ValueError("invent_phase name must be 120 characters or fewer")
+    purpose = str(
+        raw.get("purpose") or raw.get("why") or raw.get("contributes") or ""
+    ).strip()
+    guidance = str(
+        raw.get("guidance") or raw.get("instructions") or raw.get("task") or ""
+    ).strip()
+    fields_raw = raw.get("output_fields") or raw.get("fields") or []
+    if isinstance(fields_raw, str):
+        fields_raw = [p.strip() for p in re.split(r"[,\n]", fields_raw)]
+    if not isinstance(fields_raw, list):
+        fields_raw = []
+    fields: list[str] = []
+    for f in fields_raw:
+        clean = re.sub(r"[^a-zA-Z0-9_]+", "_", str(f).strip()).strip("_")[:40]
+        if clean and clean not in fields:
+            fields.append(clean)
+    if not fields:
+        fields = ["findings"]
+    return {
+        "name": name,
+        "purpose": purpose,
+        "guidance": guidance,
+        "output_fields": fields[:12],
+        "key": invented_phase_key(name),
+        "title": f"Invented phase — {name}",
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -841,6 +974,16 @@ class Methodology:
             "opportunity_contract": list(OPPORTUNITY_FIELDS),
             "external_actions": list(EXTERNAL_ACTIONS),
             "memory_actions": list(MEMORY_ACTIONS),
+            "skill_actions": list(SKILL_ACTIONS),
+            "invented_phases": {
+                "key_prefix": INVENTED_PHASE_PREFIX,
+                "max_depth": MAX_INVENTED_PHASE_DEPTH,
+                "note": (
+                    "The model may invent extra phases at runtime with "
+                    "'invent_phase'. They add work on top of the nine "
+                    "prescribed phases and never replace one."
+                ),
+            },
             "phases_allowing_external": list(PHASES_ALLOWING_EXTERNAL),
             "mode_budget_profiles": {
                 mode: {

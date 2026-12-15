@@ -68,6 +68,7 @@ from app.ads_manager import (
 )
 from app.methodology import (
     EXTERNAL_ACTIONS,
+    MAX_INVENTED_PHASE_DEPTH,
     P1_DISCOVERY,
     P2_NICHING,
     P3_COMPETITION,
@@ -83,6 +84,8 @@ from app.methodology import (
     STALL_LIMIT,
     PhaseTiming,
     focus_pivot_directive,
+    invented_phase_spec,
+    normalize_invented_phase,
     validate_opportunity,
 )
 from app.model_client import (
@@ -115,6 +118,12 @@ from app.research_data import (
     VerificationStore,
 )
 from app.research_memory import REMEMBER, ResearchMemoryStore
+from app.research_skills import (
+    SAVE_SKILL,
+    ResearchSkillStore,
+    SkillError,
+    normalize_skill,
+)
 from app.scoring import ScoreCard, compare_cards, score_candidate
 from app.search_totals import competition_text, results_captured, search_total
 from app.sessions import SessionStore
@@ -179,7 +188,10 @@ _MODEL_FAILURE_LIMIT = 3
 # is committed, so they never come back to the model as "prior decisions" and
 # never bloat a checkpoint.
 _CONTROL_KEYS = frozenset(
-    {"goto_phase", "actions", "activity_note", "notes", "memory"}
+    {
+        "goto_phase", "actions", "activity_note", "notes", "memory",
+        "invent_phase", "better_approach",
+    }
 )
 
 
@@ -398,6 +410,7 @@ class ResearchRunner:
         memory: ResearchMemoryStore | None = None,
         live_session_id: str | None = None,
         ads: AdsStore | None = None,
+        skills: ResearchSkillStore | None = None,
     ) -> None:
         self.db = db
         self.config = config
@@ -418,6 +431,9 @@ class ResearchRunner:
         # in full every step and inherited by follow-up runs (see
         # app.research_memory).
         self.research_memory = memory or ResearchMemoryStore(db)
+        # Proven research methods saved by earlier runs ('save_skill'):
+        # cross-session, injected into every prompt as working suggestions.
+        self.skills = skills or ResearchSkillStore(db)
         self.opportunities = opportunities
         self.artifacts = artifacts
         self.browser = browser
@@ -1091,6 +1107,17 @@ class ResearchRunner:
                 if prior_out is not None:
                     phase_outputs[phase] = prior_out
                     completed_phases.add(phase)
+            # Model-invented phases of this pass are reused too: their output
+            # is part of the record every later phase reasons from.
+            for inv_meta in self._invented_phase_history(session_id):
+                if int(inv_meta.get("pass") or 0) != pass_round:
+                    continue
+                inv_key = str(inv_meta.get("key") or "")
+                if not inv_key or inv_key in phase_outputs:
+                    continue
+                inv_out = self._load_phase_output(session_id, inv_key, pass_round)
+                if inv_out is not None:
+                    phase_outputs[inv_key] = inv_out
             # A committed synthesis is re-applied idempotently (existing
             # opportunity rows are skipped) so a run paused before this fix —
             # or interrupted between applying its effects and saving the
@@ -1380,15 +1407,28 @@ class ResearchRunner:
         phase: str,
         prior_outputs: dict[str, Any],
         session_started: float,
+        *,
+        custom_spec: Any = None,
+        custom_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        spec = SPECS[phase]
+        spec = custom_spec or SPECS[phase]
+        custom_meta = dict(custom_meta or {})
+        phase_title = str(
+            custom_meta.get("title") or PHASE_TITLES.get(phase, phase)
+        )
         # A follow-up continues an investigation instead of beginning one.
         # That changes the framing and the floors below — never the law.
         continuation = bool(getattr(session, "parent_session_id", None))
         # Per-mode budget profile: the SAME methodology, shaped differently
         # for a detailed brief vs keywords vs a run with no topic at all.
-        max_iter = self._phase_iterations(phase, session.mode)
-        phase_idx = PHASE_ORDER.index(phase)
+        # An invented phase has no schedule slot and no cap: it closes when
+        # its own commit lands (or the anti-stall gate forces its best output).
+        max_iter = 0 if custom_spec else self._phase_iterations(phase, session.mode)
+        try:
+            phase_idx = PHASE_ORDER.index(phase)
+        except ValueError:
+            parent = str(custom_meta.get("parent_phase") or "")
+            phase_idx = PHASE_ORDER.index(parent) if parent in PHASE_ORDER else 0
         phase_start = time.monotonic()
         timing = PhaseTiming(phase=phase, started_at=iso_now())
         timings = self._timings_for(session_id)
@@ -1402,7 +1442,7 @@ class ResearchRunner:
         )
         self.trace.record(
             session_id, KIND_PHASE,
-            phase_text(PHASE_TITLES.get(phase, phase), entering=True),
+            phase_text(phase_title, entering=True),
         )
 
         stall = 0
@@ -1530,9 +1570,16 @@ class ResearchRunner:
                     )
                     if ads_run else ""
                 ),
+                spec=spec,
+                title=phase_title,
+                invented=bool(custom_spec),
+                approach_note=self._approach_note(session_id),
+                skills=self.skills.list(limit=100),
             )
             user = build_user_prompt(
                 phase,
+                spec=spec,
+                title=phase_title,
                 mode=session.mode,
                 objective=session.objective,
                 prompt_text=session.prompt,
@@ -1581,6 +1628,7 @@ class ResearchRunner:
                 # what still separates an explore step from a commit.
                 phase_gate=self._phase_gate(
                     phase,
+                    spec=spec,
                     baseline=baseline,
                     latest=last_counts,
                     prior_outputs=prior_outputs,
@@ -1630,15 +1678,24 @@ class ResearchRunner:
                             # The thought's summary until the reply lands:
                             # where the model is and how far into the phase.
                             label=(
-                                f"{PHASE_TITLES.get(phase, phase)} · step {iteration}"
+                                f"{phase_title} · step {iteration}"
                                 + (f" · retry {contract_attempt}" if contract_attempt else "")
                             ),
                         )
                     # Explore (actions requested) → the fresh evidence comes
                     # back and the phase stays open. Commit (no actions) → the
-                    # analysis is due NOW, and only now.
-                    if not (isinstance(reply.content.get("actions"), list)
-                            and reply.content.get("actions")):
+                    # analysis is due NOW, and only now. Control-only replies
+                    # (goto / invent a phase) are not commits: they owe no
+                    # analysis of this phase's contract.
+                    is_explore = (
+                        isinstance(reply.content.get("actions"), list)
+                        and bool(reply.content.get("actions"))
+                    )
+                    is_control = bool(
+                        str(reply.content.get("goto_phase") or "").strip()
+                        or reply.content.get("invent_phase")
+                    )
+                    if not is_explore and not is_control:
                         missing_fields = [
                             f for f in spec.output_contract if f not in reply.content
                         ]
@@ -1743,6 +1800,9 @@ class ResearchRunner:
             # `remember` action is the mid-phase channel; this is the reply's
             # own optional `memory` key).
             self._capture_memory(session_id, phase, reply.content)
+            # A model-declared better way to do part of the research: recorded
+            # durably and carried in every later prompt of this run.
+            self._capture_better_approach(session_id, phase, reply.content)
             # Durable per-run token/cost accounting (exposed on the session).
             self._record_model_usage(session_id, reply)
             # Amazon Ads Manager: store whatever ads findings this reply
@@ -1855,6 +1915,13 @@ class ResearchRunner:
                                     "mode": session.mode, "iteration": iteration},
                         )
                         continue
+                    # Save a proven better method as a reusable skill for
+                    # later research sessions (cross-session store write).
+                    if action_name == SAVE_SKILL:
+                        self._save_skill_action(
+                            session_id, phase, dict(a.get("args") or {})
+                        )
+                        continue
                     # The model's own memory: written by it, read back in
                     # full on every step. A store write, never a page action.
                     if action_name == REMEMBER:
@@ -1903,6 +1970,136 @@ class ResearchRunner:
                             )
                 # Actions produced fresh evidence: loop again with it.
 
+            # --- model-invented phase --------------------------------------
+            # The model may invent a phase of its own when the prescribed
+            # phases do not cover a step that positively contributes to the
+            # research. The invented phase runs RIGHT NOW with its own contract
+            # and the full action surface; its output joins the record; the
+            # current phase then resumes (it stays open). No prescribed phase
+            # is ever skipped or replaced (see app.methodology).
+            invent_request = reply.content.get("invent_phase")
+            if (
+                invent_request
+                and not (isinstance(actions, list) and actions)
+                and not str(reply.content.get("goto_phase") or "").strip()
+            ):
+                depth = int(custom_meta.get("depth") or 0)
+                try:
+                    if depth >= MAX_INVENTED_PHASE_DEPTH:
+                        raise ValueError(
+                            "invented phase nesting limit reached "
+                            f"({MAX_INVENTED_PHASE_DEPTH}); return to the "
+                            "prescribed work"
+                        )
+                    meta = normalize_invented_phase(invent_request)
+                    meta["parent_phase"] = phase
+                    meta["depth"] = depth + 1
+                    if self._invented_phase_already_ran(
+                        session_id, meta["key"], current_pass
+                    ):
+                        raise ValueError(
+                            f"invented phase {meta['name']!r} already ran in this "
+                            "pass; its output is in PRIOR PHASE DECISIONS — "
+                            "continue with the current phase"
+                        )
+                    key = self._unique_invented_key(session_id, meta["key"])
+                    meta["key"] = key
+                    meta["pass"] = current_pass
+                    meta["at"] = iso_now()
+                except ValueError as exc:
+                    self.events.append(
+                        session_id, level="warn", actor="model",
+                        action="invented_phase_rejected",
+                        detail={"phase": phase,
+                                "error": f"{type(exc).__name__}: {exc}"[:300]},
+                    )
+                    self._note_action_result(
+                        session_id, "invent_phase", None, error=str(exc)
+                    )
+                    self._save_phase_progress(
+                        session_id, phase, iteration=iteration, stall=stall,
+                        best_output=best_output, current_pass=current_pass,
+                    )
+                    continue
+                self._record_invented_phase_meta(session_id, meta)
+                cspec = invented_phase_spec(
+                    name=meta["name"],
+                    purpose=meta["purpose"],
+                    guidance=meta["guidance"],
+                    output_fields=meta["output_fields"],
+                    parent_phase=phase,
+                )
+                self.events.append(
+                    session_id, level="info", actor="agent",
+                    action="invented_phase_started",
+                    detail={
+                        "phase": phase, "key": key, "name": meta["name"],
+                        "purpose": meta["purpose"][:300],
+                        "output_fields": meta["output_fields"],
+                    },
+                )
+                self.trace.record(
+                    session_id, KIND_PHASE,
+                    f"Invented phase '{meta['name']}' at the model's request: "
+                    f"{meta['purpose'][:200] or 'adds a step the prescribed phases do not cover'}",
+                )
+                try:
+                    invented_out = await self._run_phase(
+                        session_id, session, key, prior_outputs, session_started,
+                        custom_spec=cspec, custom_meta=meta,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                if invented_out.get("_paused") or invented_out.get("_goto"):
+                    return invented_out
+                if invented_out:
+                    wrapped = dict(invented_out)
+                    wrapped["_phase"] = {
+                        "key": key, "name": meta["name"],
+                        "title": meta["title"], "purpose": meta["purpose"],
+                    }
+                    prior_outputs[key] = wrapped
+                    try:
+                        self.checkpoints.save(
+                            session_id, f"phase_output:{key}",
+                            {"output": wrapped, "commit": "invented",
+                             "at": iso_now(), "pass": current_pass},
+                        )
+                    except Exception:
+                        pass
+                    self._note_action_result(
+                        session_id, "invent_phase", type(
+                            "R", (), {"ok": True,
+                                     "summary": f"invented phase '{meta['name']}' completed and its output is in PRIOR PHASE DECISIONS"}
+                        )()
+                    )
+                    self.events.append(
+                        session_id, level="info", actor="agent",
+                        action="invented_phase_completed",
+                        detail={"key": key, "name": meta["name"],
+                                "parent_phase": phase,
+                                "output_keys": sorted(invented_out.keys())[:20]},
+                    )
+                else:
+                    self._note_action_result(
+                        session_id, "invent_phase", None,
+                        error=(
+                            f"invented phase '{meta['name']}' produced no output "
+                            "— return to the current phase"
+                        ),
+                    )
+                    self.events.append(
+                        session_id, level="warn", actor="agent",
+                        action="invented_phase_produced_nothing",
+                        detail={"key": key, "name": meta["name"],
+                                "parent_phase": phase},
+                    )
+                self._save_phase_progress(
+                    session_id, phase, iteration=iteration, stall=stall,
+                    best_output=best_output, current_pass=current_pass,
+                )
+                continue
+
             # --- gate checks ----------------------------------------------
             missing = [f for f in spec.output_contract if f not in reply.content]
             counts = self._progress_signature(session_id)
@@ -1913,7 +2110,7 @@ class ResearchRunner:
                 spec,
                 self._output_floor(
                     phase, prior_outputs, counts["candidates"],
-                    continuation=continuation,
+                    continuation=continuation, spec=spec,
                 ),
                 continuation=continuation,
             )
@@ -4842,6 +5039,188 @@ class ResearchRunner:
         # work whose result had already scrolled out of its own feedback.
         del bucket[:-200]
 
+    # ------------------------------------------- better approach + skills
+    def _capture_better_approach(
+        self, session_id: str, phase: str, content: Any
+    ) -> None:
+        """Record a model-declared better way to do one part of the research.
+
+        Additive and never blocking: the override is stored durably and kept
+        in every later prompt of this run. It never removes a phase, a
+        required output field or an evidence gate.
+        """
+        if not isinstance(content, dict):
+            return
+        raw = content.get("better_approach")
+        if not raw:
+            return
+        if isinstance(raw, str):
+            raw = {"approach": raw}
+        if not isinstance(raw, dict):
+            return
+        approach = str(
+            raw.get("approach") or raw.get("method") or raw.get("text") or ""
+        ).strip()
+        if not approach:
+            return
+        part = str(raw.get("part") or raw.get("area") or "").strip()
+        why = str(raw.get("why") or raw.get("reason") or "").strip()
+        try:
+            cp = self.checkpoints.get_safe(session_id, "better_approaches")
+            items = list((cp.payload or {}).get("items") or []) if cp else []
+        except Exception:
+            items = []
+        for item in items:
+            if (
+                isinstance(item, dict)
+                and item.get("part") == part
+                and item.get("approach") == approach
+            ):
+                return  # same declared approach already recorded
+        entry = {
+            "phase": phase, "part": part, "approach": approach,
+            "why": why, "at": iso_now(),
+        }
+        items.append(entry)
+        try:
+            self.checkpoints.save(
+                session_id, "better_approaches", {"items": items}
+            )
+        except Exception:
+            pass
+        self.events.append(
+            session_id, level="info", actor="model",
+            action="better_approach_recorded",
+            detail={"phase": phase, "part": part[:160],
+                    "approach": approach[:300], "why": why[:300]},
+        )
+        try:
+            self.trace.record(
+                session_id, KIND_DISCOVERY,
+                f"Declared a better approach for {part or 'part of this phase'}: "
+                f"{approach[:160]}"
+                + (f" — because {why[:120]}" if why else ""),
+            )
+        except Exception:
+            pass
+
+    def _approach_note(self, session_id: str) -> str:
+        """Prompt block: every better approach declared so far this run."""
+        try:
+            cp = self.checkpoints.get_safe(session_id, "better_approaches")
+            items = list((cp.payload or {}).get("items") or []) if cp else []
+        except Exception:
+            items = []
+        if not items:
+            return ""
+        lines = [
+            "BETTER APPROACHES ACTIVE IN THIS RUN (declared by you because the "
+            "default way was not the best way for that part — keep using them; "
+            "no phase, output field or evidence gate is removed by them):"
+        ]
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            head = f"- [{item.get('phase') or 'research'}] "
+            if item.get("part"):
+                head += f"{item['part']}: "
+            head += str(item.get("approach") or "")
+            if item.get("why"):
+                head += f" (because {item['why']})"
+            lines.append(head)
+        return "\n".join(lines)
+
+    def _save_skill_action(
+        self, session_id: str, phase: str, args: dict[str, Any]
+    ) -> None:
+        """Store a proven research method as a cross-session skill."""
+        try:
+            norm = normalize_skill(args)
+            skill = self.skills.save(
+                name=norm["name"],
+                description=norm["description"],
+                when_to_use=norm["when_to_use"],
+                steps=norm["steps"],
+                evidence=norm["evidence"],
+                phase=norm["phase"] or phase,
+                origin_session_id=session_id,
+            )
+        except (SkillError, Exception) as exc:
+            reason = f"skill not saved: {exc}"
+            self.events.append(
+                session_id, level="warn", actor="agent",
+                action="skill_save_rejected",
+                detail={"phase": phase, "reason": reason[:400]},
+            )
+            self._note_action_result(session_id, SAVE_SKILL, None, error=reason)
+            return
+        self.events.append(
+            session_id, level="info", actor="agent", action="skill_saved",
+            detail={"phase": phase, "skill_id": skill.id,
+                    "name": skill.name,
+                    "steps": len(skill.steps)},
+        )
+        try:
+            self.trace.record(
+                session_id, KIND_DISCOVERY,
+                f"Saved a reusable research skill: {skill.name}"
+                + (f" — {skill.description[:140]}" if skill.description else ""),
+            )
+        except Exception:
+            pass
+        bucket = self._recent_action_results.setdefault(session_id, [])
+        bucket.append({
+            "action": SAVE_SKILL,
+            "ok": True,
+            "summary": (
+                f"saved skill #{skill.id} '{skill.name}'; it will be shown to "
+                "future research sessions"
+            ),
+        })
+        del bucket[:-200]
+
+    # ------------------------------------------------ invented-phase records
+    def _invented_phase_history(self, session_id: str) -> list[dict[str, Any]]:
+        try:
+            cp = self.checkpoints.get_safe(session_id, "invented_phases")
+            rows = list((cp.payload or {}).get("phases") or []) if cp else []
+        except Exception:
+            return []
+        return [r for r in rows if isinstance(r, dict)]
+
+    def _record_invented_phase_meta(
+        self, session_id: str, meta: dict[str, Any]
+    ) -> None:
+        rows = self._invented_phase_history(session_id)
+        rows.append(dict(meta))
+        try:
+            self.checkpoints.save(
+                session_id, "invented_phases", {"phases": rows}
+            )
+        except Exception:
+            pass
+
+    def _invented_phase_already_ran(
+        self, session_id: str, key: str, pass_round: int
+    ) -> bool:
+        return any(
+            str(r.get("key") or "") == key
+            and int(r.get("pass") or 0) == int(pass_round)
+            for r in self._invented_phase_history(session_id)
+        )
+
+    def _unique_invented_key(self, session_id: str, base: str) -> str:
+        used = {
+            str(r.get("key") or "")
+            for r in self._invented_phase_history(session_id)
+        }
+        if base not in used:
+            return base
+        n = 2
+        while f"{base}_{n}" in used:
+            n += 1
+        return f"{base}_{n}"
+
     def _remember(
         self, session_id: str, phase: str, args: dict[str, Any]
     ) -> None:
@@ -5019,6 +5398,7 @@ class ResearchRunner:
         candidates_seen: int,
         *,
         continuation: bool = False,
+        spec: Any = None,
     ) -> int:
         """How many primary-output items this phase needs before it may commit.
 
@@ -5031,7 +5411,7 @@ class ResearchRunner:
         - adversarial verification and synthesis declare 0 (the deterministic
           pipeline and the opportunity contract decide instead of the model).
         """
-        spec = SPECS[phase]
+        spec = spec or SPECS[phase]
         want = spec.min_output_items
         if want <= 0:
             return 0
@@ -5078,6 +5458,7 @@ class ResearchRunner:
         prior_outputs: dict[str, Any],
         session_started: float = 0.0,
         continuation: bool = False,
+        spec: Any = None,
     ) -> dict[str, Any]:
         """Deterministic exit-gate snapshot for the model's prompt.
 
@@ -5086,7 +5467,7 @@ class ResearchRunner:
         depth-raised one, so the model sees exactly how much more research
         the phase owes before it may close.
         """
-        spec = SPECS[phase]
+        spec = spec or SPECS[phase]
         primary = spec.output_contract[0]
         evidence_new = max(0, latest["evidence_total"] - baseline["evidence_total"])
         required = max(
@@ -5101,7 +5482,7 @@ class ResearchRunner:
                 spec,
                 self._output_floor(
                     phase, prior_outputs, latest["candidates"],
-                    continuation=continuation,
+                    continuation=continuation, spec=spec,
                 ),
                 continuation=continuation,
             ),
