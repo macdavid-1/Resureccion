@@ -95,6 +95,10 @@ fi
 # ---------------------------------------------------------------------------
 if [ -f .env ]; then
   say ".env already present — leaving it untouched"
+  # A root-owned .env (from an older run) cannot be read by the app user.
+  if [ "$OWNER_USER" != "root" ] && [ "$(stat -c %U .env 2>/dev/null)" = "root" ]; then
+    chown "$OWNER_USER" .env && printf '  fixed ownership: .env was owned by root\n'
+  fi
 else
   say "Creating .env"
 
@@ -156,6 +160,12 @@ BROWSER_IDLE_SHUTDOWN_SECONDS=300
 MAX_CONCURRENT_SESSIONS=1
 ENVEOF
   )
+  # This script runs as root (sudo), so the heredoc above creates the file
+  # root-owned. Hand it to the app user, or pm2 (run.sh) cannot read it.
+  if [ "$OWNER_USER" != "root" ]; then
+    chown "$OWNER_USER" .env
+  fi
+  chmod 600 .env
 
   if [ -n "$GENERATED_PW" ]; then
     say "Generated login password (change it in the app, then edit .env):"
