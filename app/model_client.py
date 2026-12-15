@@ -829,8 +829,16 @@ class ModelClient:
             raise _Retryable(f"model transport error: {exc}") from exc
 
         raw_content = "".join(content_parts)
-        if chunks == 0 or not raw_content.strip():
+        if chunks == 0:
+            return None  # the endpoint did not stream — the plain POST is the contract
+        if not raw_content.strip() and finish_reason != "length":
             return None  # nothing usable — the plain POST is the contract
+        # A stream that ran out of completion budget while still thinking
+        # (finish_reason == "length" with no answer text yet) is a finished
+        # response, not a stream failure. Returning None here would pay for an
+        # identical plain POST that is already known to be cut off. The shaped
+        # reply lets call() take its normal truncation path (one retry with
+        # more room) instead of billing the same request twice.
         message: dict[str, Any] = {"content": raw_content}
         reasoning = "".join(reasoning_parts)
         if reasoning:

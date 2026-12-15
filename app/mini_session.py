@@ -498,6 +498,7 @@ class MiniSessionService:
             )
             deadline = time.monotonic() + timeout
             seen_owner_id = 0
+            empty_replies = 0
             while True:
                 if self._cancel.get(mini_id):
                     store.update(
@@ -606,11 +607,30 @@ class MiniSessionService:
                 if not actions:
                     # Nothing run and nothing answered: ask once more with the
                     # record of what it said, so a lost reply is not a lost job.
+                    # A second empty reply is not a lost job — it is a model
+                    # that will not act or answer, and re-sending the whole
+                    # record until the time budget runs out only burns tokens.
+                    empty_replies += 1
+                    if empty_replies > 1:
+                        message = (
+                            "the model returned no actions and no answer "
+                            "twice in a row"
+                        )
+                        store.update(
+                            mini_id, status="failed", finished_at=iso_now(),
+                            error=message,
+                        )
+                        self._event(
+                            session_id, "mini_session_failed", mini_id,
+                            {"error": message},
+                        )
+                        return
                     store.add_step(
                         mini_id, kind="result",
                         text="no actions were requested and no answer was given",
                     )
                     continue
+                empty_replies = 0
                 for item in actions:
                     outcome = await executor.execute(
                         session_id=session_id,

@@ -74,7 +74,11 @@ async def generate_session_name(
     )
     try:
         reply = await model.call(
-            session_id, system=system, user=user, max_tokens=64,
+            session_id, system=system, user=user, max_tokens=96,
+            # A 3-7 word title needs no chain-of-thought: at the research
+            # model's high effort, thinking alone fills the small completion
+            # budget, the reply is cut off, and the token spend is wasted.
+            reasoning_effort="none",
             temperature=0.4, max_retries=1, label="Naming this session",
         )
         name = _valid_name(str((reply.content or {}).get("name") or ""))
