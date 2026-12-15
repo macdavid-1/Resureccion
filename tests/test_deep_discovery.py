@@ -207,9 +207,10 @@ async def test_census_walks_charts_and_categories(db, config):
     res = await census.run(
         session_id="s1", marketplaces=[AMAZON_MARKETPLACES["us"]]
     )
-    assert res.charts_captured == 2          # bestsellers + new releases
+    # New Releases is the model's live investigation, not a backend task.
+    assert res.charts_captured == 1          # the Best Sellers chart
     assert res.visited_nodes == 2            # the two allow-listed links only
-    assert len(res.categories) == 4
+    assert len(res.categories) == 3
     rows = store.list("s1")
     assert rows and all(r.kind == "census" for r in rows)
     cat = [r for r in rows if r.data.get("category") == "Grief & Bereavement"]

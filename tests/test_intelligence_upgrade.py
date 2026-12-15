@@ -289,7 +289,9 @@ async def test_ai_discovery_measures_at_least_twenty_categories_deeper_than_one_
     )
     assert res.visited_nodes >= 20
     assert res.depth_reached >= 2          # subcategories, not one flat hop
-    assert res.charts_captured >= 2        # best sellers + new releases
+    assert res.charts_captured >= 1        # the Best Sellers chart
+    # New Releases is the model's live Phase 1 investigation, not a backend walk.
+    assert "/gp/new-releases/books" not in browser.opened
     assert res.categories
     strength = res.categories[0]["strength"]
     assert strength["basis"] == "measured"
@@ -318,6 +320,14 @@ async def test_ai_discovery_lets_the_model_direct_the_walk():
     assert calls["n"] >= 1
     assert res.ai_directed_prompts >= 1
     assert res.visited_nodes >= 4
+
+
+def test_new_releases_is_not_a_backend_seed():
+    from app.ai_discovery import SEED_PATHS
+
+    paths = [path for _label, path in SEED_PATHS]
+    assert "/gp/bestsellers/books" in paths
+    assert "/gp/new-releases/books" not in paths
 
 
 def test_category_strength_is_buyer_activity_not_rank():

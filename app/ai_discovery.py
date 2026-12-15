@@ -7,9 +7,11 @@ the map the backend had drawn.
 
 This module replaces it with **AI-directed exploration**:
 
-- the walk starts from Amazon's own store structure — Best Sellers, New
-  Releases and their **BSR category** charts — and expands into
-  **subcategories, level by level, deeper than one hop**,
+- the walk starts from Amazon's own store structure — Best Sellers and its
+  **BSR category** charts — and expands into **subcategories, level by
+  level, deeper than one hop**. The New Releases chart is NOT walked here:
+  that exploration belongs to the model itself, as a live investigation in
+  Phase 1 that follows whatever leads it finds,
 - at every step the model is given the current frontier (the category links
   actually found on the pages just read) and chooses which node to open next,
   plus any node it wants to add from what it has seen,
@@ -40,12 +42,11 @@ from app.census import _CATEGORY_LINKS_JS, _ITEMS_JS, _review_median
 from app.marketplace import Marketplace
 from app.redact import redact, scrub_url
 
-# Chart entry points. `/gp/bestsellers/books` and `/gp/new-releases/books`
-# are the Best Sellers and New Releases charts; the browse nodes discovered on
-# them are BSR category charts, and each of those exposes its own children.
+# Chart entry point for the measured backend map. New Releases is not a
+# backend seed: the model explores New Releases itself in Phase 1 (as a live
+# investigation that flows where the leads point), not as a rigid walk.
 SEED_PATHS: tuple[tuple[str, str], ...] = (
     ("best_sellers", "/gp/bestsellers/books"),
-    ("new_releases", "/gp/new-releases/books"),
 )
 
 _BSR_MARKERS = ("/gp/bestsellers/", "zgbs")

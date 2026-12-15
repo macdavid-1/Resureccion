@@ -207,6 +207,11 @@ async def stream(session_id: str, request: Request, max_events: int = 0) -> Resp
     )
 
 
+def _ascii_header(value: str) -> str:
+    """Header values must be ASCII; page titles and URLs can hold other marks."""
+    return str(value or "").encode("ascii", "replace").decode("ascii")
+
+
 @router.get("/{session_id}/live-view/frame")
 async def live_frame(session_id: str, request: Request) -> Response:
     _auth(request)
@@ -220,7 +225,11 @@ async def live_frame(session_id: str, request: Request) -> Response:
     return Response(
         content=frame.data,
         media_type="image/jpeg",
-        headers={"Cache-Control": "no-store", "X-Frame-Url": frame.url, "X-Frame-Title": frame.title},
+        headers={
+            "Cache-Control": "no-store",
+            "X-Frame-Url": _ascii_header(frame.url),
+            "X-Frame-Title": _ascii_header(frame.title),
+        },
     )
 
 

@@ -32,6 +32,7 @@ import base64
 import json
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -89,6 +90,22 @@ class ModelContractError(ModelError):
         super().__init__(message)
         self.missing = missing
         self.raw = raw
+
+
+def _ascii_header(value: Any, *, fallback: str = "", squash: bool = False) -> str:
+    """Make a header value safe for httpx, which encodes headers as ASCII.
+
+    Invisible format/control marks (left-to-right mark, BOM, zero-width space)
+    are dropped, accents are folded to plain letters, and any other non-ASCII
+    character is left out. A key pasted with an invisible mark still works.
+    """
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = "".join(
+        ch for ch in text if unicodedata.category(ch) not in ("Cf", "Cc")
+    )
+    text = text.encode("ascii", "ignore").decode("ascii")
+    text = "".join(text.split()) if squash else " ".join(text.split())
+    return text or fallback
 
 
 class _Retryable(Exception):
@@ -282,12 +299,15 @@ class ModelClient:
         return self.config.model_name or DEFAULT_MODEL
 
     def _headers(self) -> dict[str, str]:
+        key = _ascii_header(self.config.model_api_key, squash=True)
         headers = {
-            "Authorization": f"Bearer {self.config.model_api_key}",
+            "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
         }
         # OpenRouter attribution headers (optional, harmless elsewhere).
-        title = getattr(self.config, "app_title", None) or "Resurreccion"
+        title = _ascii_header(
+            getattr(self.config, "app_title", None), fallback="Resurreccion"
+        )
         headers.setdefault("X-Title", title)
         return headers
 

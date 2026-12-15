@@ -72,6 +72,30 @@ async def test_successful_call_returns_parsed_json():
 
 
 @pytest.mark.asyncio
+async def test_invisible_marks_in_key_and_title_do_not_break_headers():
+    """A key pasted with U+200E (or a non-ASCII title) must not crash httpx."""
+    cfg = _config(
+        model_api_key="\u200esk-test\u200f",
+        app_title="Resurrección\u200e",
+    )
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["auth"] = request.headers.get("Authorization")
+        seen["title"] = request.headers.get("X-Title")
+        return _response({"signals": [], "observations": []})
+
+    client = ModelClient(cfg, transport=_transport(handler))
+    reply = await client.call(
+        "s1", system="sys", user="usr", expect_fields=("signals", "observations"),
+    )
+    assert reply.content == {"signals": [], "observations": []}
+    assert seen["auth"] == "Bearer sk-test"
+    assert seen["title"] == "Resurreccion"
+    await client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_text_mode_returns_markdown_verbatim_and_asks_for_no_json():
     """The report is prose: no response_format, no JSON parsing, raw text back."""
     cfg = _config()

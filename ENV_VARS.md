@@ -177,7 +177,7 @@ quality gate or the verification engine.
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
-| `DISCOVERY_AI_ENABLED` | no | `true` | AI-directed exploration of Amazon's store structure: Best Sellers, New Releases and BSR category charts, into subcategories and deeper levels, with the model choosing the next node from the real frontier |
+| `DISCOVERY_AI_ENABLED` | no | `true` | AI-directed mapping of Best Sellers and its BSR category charts into subcategories and deeper levels, with the model choosing the next node from the real frontier. Exploring New Releases is the model's own live investigation in Phase 1, not a backend walk |
 | `DISCOVERY_MIN_CATEGORIES` | no | `20` | Categories that must actually be measured before the walk may finish (a floor, not a target) |
 | `DISCOVERY_MAX_CATEGORIES` | no | `0` | Optional ceiling on measured categories. `0` = no maximum: the walk ends when the frontier or the time budget does |
 | `DISCOVERY_MAX_DEPTH` | no | `4` | Subcategory depth the walk may reach (1 = the chart pages only) |

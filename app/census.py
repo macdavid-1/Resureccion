@@ -219,9 +219,10 @@ class CategoryCensus:
         budget_left = self.max_categories
 
         # 1. The bestseller chart itself (top of the market, measured).
+        # New Releases is NOT walked here: exploring New Releases belongs to
+        # the model as a live Phase 1 investigation, not a backend task.
         chart_specs = (
             ("bestsellers", "/gp/bestsellers/books"),
-            ("new_releases", "/gp/new-releases/books"),
         )
         category_links: list[dict[str, str]] = []
         for label, path in chart_specs:

@@ -480,17 +480,26 @@ class ActionExecutor:
             await self.browser.close_page(page)
 
     async def _do_new_releases(self, session_id: str, args: dict[str, Any]) -> ActionResult:
+        """Open the New Releases chart, or a category path under it.
+
+        The exploration is the model's own live investigation: no path means
+        the chart root, and a path from what it saw on the page lets it follow
+        a category wherever the evidence leads.
+        """
         mkt = self._marketplace_for(args)
-        page = await self.browser.open_marketplace(mkt, "/gp/new-releases/books")
+        path = str(args.get("path") or "").strip() or "/gp/new-releases/books"
+        if not path.startswith("/"):
+            path = "/" + path
+        page = await self.browser.open_marketplace(mkt, path)
         try:
             await self._check_auth_wall(page, session_id)
             captured = await self.collector.capture_page_state(
-                page, session_id=session_id, note=f"new releases {mkt.code}"
+                page, session_id=session_id, note=f"new releases {path} on {mkt.code}"
             )
             return ActionResult(
                 action="new_releases", ok=True, marketplace=mkt.code,
                 url=scrub_url(page.url), evidence_ids=[captured.record.id],
-                summary=f"opened new releases on {mkt.code}",
+                summary=f"opened new releases {path} on {mkt.code}",
             )
         finally:
             await self.browser.close_page(page)

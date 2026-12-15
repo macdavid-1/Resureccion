@@ -2991,9 +2991,11 @@ class ResearchRunner:
     async def _discovery_preflight(
         self, session_id: str, session: Any, marketplaces: list[Marketplace]
     ) -> None:
-        """Deterministic preflight: walk the market's charts and browse nodes.
+        """Deterministic preflight: walk Best Sellers and its browse nodes.
 
-        Runs BEFORE Phase 1 so discovery reasons over a measured map, and runs
+        New Releases is deliberately NOT walked here — exploring it is the
+        model's own live investigation in Phase 1. Runs BEFORE Phase 1 so the
+        model reasons over a measured map, and runs
         ONCE per session — the durable checkpoint makes a resumed session
         reuse it instead of re-walking.
 
@@ -3058,9 +3060,9 @@ class ResearchRunner:
             )
             self.trace.record(
                 session_id, KIND_DISCOVERY,
-                "Measuring the store map first: bestseller charts and browse-node "
-                "categories (deterministic backend work, no model) — keyword "
-                "research itself is the model's, done live",
+                "Measuring the store map first: Best Sellers and its BSR category "
+                "charts (deterministic backend work, no model) — keyword research "
+                "and the New Releases investigation are the model's, done live",
             )
 
         if will_census:
@@ -3150,16 +3152,17 @@ class ResearchRunner:
             if not configured or self._cancelled or self._pause_requested:
                 return {}
             system = (
-                "You direct a market-discovery walk over Amazon's own store "
-                "structure. You are given the frontier of chart/category nodes "
-                "actually found on the pages just read, and what has been "
-                "measured so far. Choose which nodes to open next — the most "
-                "promising regions, subcategories under strong parents, and "
+                "You direct a measured map of Amazon's Best Sellers chart and "
+                "its BSR category charts. You are given the frontier of chart/"
+                "category nodes actually found on the pages just read, and what "
+                "has been measured so far. Choose which nodes to open next — the "
+                "most promising regions, subcategories under strong parents, and "
                 "deeper levels — and optionally add nodes you want visited."
                 "\nRules: category RANK does not prove demand — prefer nodes "
-                "whose top items show real buyer activity. Include Best "
-                "Sellers, New Releases and BSR category charts. There is no "
-                "maximum; keep exploring while promising nodes remain. Reply "
+                "whose top items show real buyer activity. New Releases is not "
+                "walked here; it is the research phase's own live investigation. "
+                "There is no maximum; keep exploring while promising nodes "
+                "remain. Reply "
                 'with strict JSON only: {"paths": ["/gp/bestsellers/..."], '
                 '"add": [{"path": "/b/...", "label": "...", "depth": 2}], '
                 '"why": "one line"}'

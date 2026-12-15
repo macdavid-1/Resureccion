@@ -7,8 +7,23 @@ hardcoded and no secrets live in the repo.
 from __future__ import annotations
 
 import os
+import unicodedata
 from functools import lru_cache
 from pathlib import Path
+
+
+def _env_text(name: str, default: str = "") -> str:
+    """Env text with invisible format/control marks removed.
+
+    Keys and titles pasted from a phone or web page can carry a left-to-right
+    mark (U+200E), a zero-width space or a BOM. Those characters are not part
+    of the value, and HTTP headers cannot encode them (they must be ASCII).
+    """
+    raw = os.environ.get(name, default)
+    cleaned = "".join(
+        ch for ch in str(raw) if unicodedata.category(ch) not in ("Cf", "Cc")
+    )
+    return cleaned.strip()
 
 
 def _flag(name: str, default: bool) -> bool:
@@ -287,9 +302,9 @@ class Config:
         # --- research model (OpenAI-compatible; DeepInfra MiMo-V2.6-Flash default)
         # MiMo-V2.6-Flash: a thinking model with native vision and 1M context.
         # It reasons, orchestrates, reads screenshots, and emits JSON actions.
-        self.model_api_key = os.environ.get("MODEL_API_KEY", "").strip()
-        self.model_base_url = os.environ.get("MODEL_BASE_URL", DEFAULT_BASE_URL).strip()
-        self.model_name = os.environ.get("MODEL_NAME", DEFAULT_MODEL).strip()
+        self.model_api_key = _env_text("MODEL_API_KEY")
+        self.model_base_url = _env_text("MODEL_BASE_URL", DEFAULT_BASE_URL)
+        self.model_name = _env_text("MODEL_NAME", DEFAULT_MODEL)
         # Thinking: MiMo-V2.6-Flash is a reasoning model. DeepInfra's
         # OpenAI-compatible API takes `reasoning_effort` for reasoning models
         # and silently ignores it on models that don't support it, so sending
@@ -377,7 +392,7 @@ class Config:
         # margin" (see report_writer._fit_context).
         self.report_context_chars = max(0, _int_env("REPORT_CONTEXT_CHARS", 1_200_000))
         # Optional headers for OpenRouter attribution.
-        self.app_title = os.environ.get("APP_TITLE", "Resurreccion").strip()
+        self.app_title = _env_text("APP_TITLE", "Resurreccion")
 
         # --- browser infrastructure -------------------------------------------
         # Persistent browser profiles live under DATA_DIR so they survive
