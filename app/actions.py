@@ -30,7 +30,7 @@ from typing import Any
 from urllib.parse import quote_plus, urlparse
 
 from app import model_browser
-from app.ads_manager import AdsStore, parse_asin
+from app.ads_manager import AdsStore, parse_asin, parse_confidence
 from app.amazon_auth import ACCOUNT_AMAZON, AmazonAuthManager
 from app.browser_manager import (
     BrowserManager,
@@ -781,7 +781,7 @@ class ActionExecutor:
         target = self._ads_store(session_id).record_target(
             session_id, kind=kind, value=value,
             rationale=str(args.get("rationale") or args.get("why") or ""),
-            confidence=float(args.get("confidence") or 0.0),
+            confidence=parse_confidence(args.get("confidence")),
             evidence_ids=[str(e) for e in (args.get("evidence_ids") or [])],
         )
         if target is None:

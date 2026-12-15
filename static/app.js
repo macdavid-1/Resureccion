@@ -341,11 +341,16 @@
     const el = $("#ws-ads");
     const panel = $("#ads-panel");
     if (!el || !panel) return;
+    panel.classList.add("hidden");
     try {
       const d = await api(`/api/sessions/${id}/ads`);
-      panel.classList.toggle("hidden", d.mode !== "ads" && !(d.qualified || []).length);
+      // /ads always reports mode "ads"; the session's own mode decides
+      // whether this panel belongs to the open run.
+      const isAds = ((d.session || {}).mode === "ads") || (d.qualified || []).length > 0;
+      panel.classList.toggle("hidden", !isAds);
       renderAds(d);
     } catch (e) {
+      panel.classList.add("hidden");
       el.innerHTML = `<p class="muted" style="font-size:0.82rem">${esc(e.message)}</p>`;
     }
   }

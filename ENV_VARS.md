@@ -251,7 +251,7 @@ volume.
 | `BROWSER_DEFAULT_TIMEOUT_SECONDS` | no | `45` | Playwright default action timeout |
 | `BROWSER_NAV_TIMEOUT_SECONDS` | no | `60` | Navigation timeout |
 | `BROWSER_MAX_OPEN_PAGES` | no | `4` | Page pool cap (2-core budget) |
-| `BROWSER_CONTENT_PROCESSORS` | no | `2` | Firefox content processes (`dom.ipc.processCount`) — the main lever for fitting the engine to the host. Each costs a few hundred MB of RAM: keep `2` on a small box, `3`–`4` on a 4-core/8 GB VPS. Clamped to 1–8 so a typo can never starve or overcommit the browser; a non-integer is a loud boot error. The pm2 profile on a 4 vCPU/8 GB box sets `3` |
+| `BROWSER_CONTENT_PROCESSORS` | no | `2` | Firefox content processes (`dom.ipc.processCount`) — the main lever for fitting the engine to the host. Each costs a few hundred MB of RAM: keep `2` on a small box, `3`–`4` on a 4-core/8 GB VPS. Clamped to 1–8 so a typo can never starve or overcommit the browser; a non-integer is a loud boot error. The pm2 profile and deploy script set `2` (2 vCPU / 4 GB box) |
 | `BROWSER_USER_AGENT` | no | — | Optional explicit UA override |
 | `BROWSER_LOCALE` | no | `en-US` | Browser locale |
 | `BROWSER_TIMEZONE` | no | `America/New_York` | Browser timezone |

@@ -130,6 +130,23 @@ def _clamp01(value: Any) -> float | None:
     return max(0.0, min(1.0, num))
 
 
+def parse_confidence(value: Any) -> float:
+    """Read a model- or owner-supplied confidence as 0..1 without raising.
+
+    A non-numeric value (for example the word "high") becomes 0.0 so one bad
+    field never drops a whole reply of findings.
+    """
+    if value in (None, "") or isinstance(value, bool):
+        return 0.0
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if num != num:  # NaN
+        return 0.0
+    return max(0.0, min(1.0, num))
+
+
 def _int_or_none(value: Any) -> int | None:
     if value is None or value == "" or isinstance(value, bool):
         return None
@@ -815,7 +832,7 @@ class AdsStore:
                     evidence_ids = excluded.evidence_ids
                 """,
                 (session_id, kind_n, raw[:400], str(rationale or "")[:2000],
-                 max(0.0, min(1.0, float(confidence or 0.0))), json.dumps(ids), now),
+                 parse_confidence(confidence), json.dumps(ids), now),
             )
             row = conn.execute(
                 "SELECT * FROM ads_targets WHERE session_id = ? AND kind = ? AND value = ?",
@@ -1047,6 +1064,10 @@ def _keyword_record(raw: Any, *, default_marketplace: str = "") -> dict[str, Any
         record.get("marketplace") or default_marketplace or ""
     ).strip().lower()[:12]
     observations = record.get("observations")
+    # The prompt contract names the field 'observed'; accept both spellings so
+    # the measurements are never dropped over one word.
+    if not observations:
+        observations = record.get("observed")
     if isinstance(observations, str):
         try:
             observations = json.loads(observations)
@@ -1115,7 +1136,13 @@ def ingest_reply(
         evidence = _json_list(fields.pop("evidence_ids", [])) + _json_list(fields.pop("evidence", []))
         asin = str(fields.pop("asin", "") or "")
         marketplace = str(fields.pop("marketplace", "") or default_marketplace)
-        note = str(fields.pop("note", "") or fields.pop("notes", "") or "")
+        note = fields.pop("note", "")
+        notes = fields.pop("notes", "")
+        if not note:
+            if isinstance(notes, list):
+                note = "; ".join(str(x) for x in notes if str(x).strip())
+            else:
+                note = str(notes or "")
         store.upsert_profile(
             session_id, asin=asin, marketplace=marketplace,
             fields=fields, evidence_ids=[str(e) for e in evidence if str(e).strip()],
@@ -1163,7 +1190,7 @@ def ingest_reply(
         if store.record_target(
             session_id, kind=kind, value=str(item.get("value") or item.get("asin") or item.get("keyword") or ""),
             rationale=str(item.get("rationale") or item.get("why") or ""),
-            confidence=float(item.get("confidence") or 0.0),
+            confidence=parse_confidence(item.get("confidence")),
             evidence_ids=[str(e) for e in _json_list(item.get("evidence_ids") or item.get("evidence") or [])],
         ):
             out["targets"] += 1

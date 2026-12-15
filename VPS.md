@@ -3,9 +3,9 @@
 This is the guide for putting Resurrección alone on a dedicated server. Every
 command is copy-paste.
 
-The reference machine is **4 vCPU / 8 GB RAM** (Ubuntu 22.04 or 24.04, or
-Debian 12). It works on bigger or smaller boxes — the setup script sizes swap
-to match whatever it runs on.
+The reference machine is **2 vCPU / 4 GB RAM** (Ubuntu 24.04 LTS recommended;
+Ubuntu 22.04 and Debian 12 also work). It works on bigger or smaller boxes —
+the setup script sizes swap to match whatever it runs on.
 
 ## What runs on the box
 
@@ -217,7 +217,7 @@ across reboots.
 
 ## How it survives trouble
 
-**Memory guardrail.** pm2 restarts the app if it passes **6 GB** or **90%
+**Memory guardrail.** pm2 restarts the app if it passes **2.5 GB** or **90%
 sustained CPU**. That is deliberate: a controlled restart is far better than
 the kernel reaching in and killing a random process. Restart is safe because
 every state change is written to SQLite *before* it is acted on, and on boot
@@ -273,14 +273,15 @@ volume, snapshots in `/data/backups` inside it — rsync from the host via
 The browser is the only thing that can runaway, so it is the only thing you
 would tune:
 
-| Setting | On 8 GB | Meaning |
+| Setting | On 4 GB | Meaning |
 |---|---|---|
-| `BROWSER_CONTENT_PROCESSORS` | `3` | Firefox content processes. Each costs a few hundred MB. `2` on a small box, up to `8` on a large one. |
-| `BROWSER_MAX_OPEN_PAGES` | `6` | Pages open at once. More pages = more memory and more CPU. |
+| `BROWSER_CONTENT_PROCESSORS` | `2` | Firefox content processes. Each costs a few hundred MB. Keep `2` on a 4 GB box; `3`–`4` on a 4-core/8 GB VPS, up to `8` on a large one. |
+| `BROWSER_MAX_OPEN_PAGES` | `4` | Pages open at once. More pages = more memory and more CPU. |
 | `BROWSER_IDLE_SHUTDOWN_SECONDS` | `300` | Browser stops after 5 idle minutes, freeing its memory. |
 
-These are already set for the 4 vCPU / 8 GB box in `ecosystem.config.cjs`.
-Change them in `.env` if your machine differs.
+These are already set for the 2 vCPU / 4 GB box in `ecosystem.config.cjs`,
+and the deploy script writes the same values into `.env`. Change them in
+`.env` only if your machine differs.
 
 ## If something is wrong
 

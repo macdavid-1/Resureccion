@@ -16,7 +16,7 @@
  *   - exactly ONE instance, fork mode. Never `instances: N` or cluster mode:
  *     two instances would fight over the same browser profile directory and
  *     the same SQLite file.
- *   - the memory guardrail is the important knob on an 8 GB box. Firefox is
+ *   - the memory guardrail is the important knob on a 4 GB box. Firefox is
  *     the only process that can runaway, and pm2's max_memory_restart kills
  *     and respawns the app BEFORE the kernel OOM killer reaches in and takes
  *     a random process. Restart is safe: every session transition is
@@ -49,11 +49,12 @@ module.exports = {
       exec_mode: "fork",
       instances: 1,
 
-      // --- resource guardrails (4 vCPU / 8 GB host) -------------------------
-      // Headroom below: OS + Docker-free host baseline is ~0.5-0.8 GB, and
-      // the Node PDF sidecar is a short-lived child, not a resident. 6 GB is
-      // the line where we would rather restart deliberately than be OOM-killed.
-      max_memory_restart: "6G",
+      // --- resource guardrails (2 vCPU / 4 GB host) -------------------------
+      // Headroom below: OS + host baseline is ~0.5-0.8 GB, and the Node PDF
+      // sidecar is a short-lived child, not a resident. 2.5 GB is the line
+      // where we would rather restart deliberately than be OOM-killed; the
+      // 4 GB swap file absorbs the peak while the restart happens.
+      max_memory_restart: "2500M",
       // CPU above ~3.5 sustained cores for minutes means the browser is
       // thrashing; restart recovers it far more cleanly than letting it crawl.
       max_cpu_restart: 90,
@@ -76,9 +77,11 @@ module.exports = {
         HOST: "0.0.0.0",
         PORT: "7860",
         PYTHONUNBUFFERED: "1", // stream logs instead of buffering them
-        // 4 vCPU gives the engine room the 2-core default assumed:
-        BROWSER_CONTENT_PROCESSORS: "3",
-        BROWSER_MAX_OPEN_PAGES: "6",
+        // Small-box browser budget: 2 content processes and 4 pages keep
+        // Camoufox inside a 4 GB box. Raise only on a bigger host.
+        BROWSER_CONTENT_PROCESSORS: "2",
+        BROWSER_MAX_OPEN_PAGES: "4",
+        BROWSER_IDLE_SHUTDOWN_SECONDS: "300",
         BROWSER_HEADLESS: "true",
         // One browser, one research session at a time on this box.
         MAX_SESSIONS: "5",

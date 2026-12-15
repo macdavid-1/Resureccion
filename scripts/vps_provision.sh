@@ -1,5 +1,5 @@
 #!/bin/sh
-# Provision a standalone VPS for Resurrección (4 vCPU / 8 GB reference, but it
+# Provision a standalone VPS for Resurrección (2 vCPU / 4 GB reference, but it
 # adapts to whatever it runs on). Idempotent — safe to re-run.
 #
 #   sudo sh scripts/vps_provision.sh              # full provisioning
