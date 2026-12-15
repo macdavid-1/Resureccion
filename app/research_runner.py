@@ -68,6 +68,7 @@ from app.ads_manager import (
 )
 from app.methodology import (
     EXTERNAL_ACTIONS,
+    MAX_BETTER_APPROACHES_PER_RUN,
     MAX_INVENTED_PHASE_DEPTH,
     P1_DISCOVERY,
     P2_NICHING,
@@ -84,7 +85,9 @@ from app.methodology import (
     STALL_LIMIT,
     PhaseTiming,
     focus_pivot_directive,
+    apply_better_approach_spec,
     invented_phase_spec,
+    normalize_better_approach,
     normalize_invented_phase,
     validate_opportunity,
 )
@@ -193,6 +196,20 @@ _CONTROL_KEYS = frozenset(
         "invent_phase", "better_approach",
     }
 )
+
+
+def _better_approach_actions(content: Any) -> list[dict[str, Any]]:
+    """The actions a reply's better_approach wants run right away."""
+    raw = content.get("better_approach") if isinstance(content, dict) else None
+    if not isinstance(raw, dict):
+        return []
+    acts = raw.get("actions")
+    if not isinstance(acts, list):
+        return []
+    return [
+        dict(a) for a in acts
+        if isinstance(a, dict) and str(a.get("action") or "").strip()
+    ]
 
 
 @asynccontextmanager
@@ -1411,7 +1428,8 @@ class ResearchRunner:
         custom_spec: Any = None,
         custom_meta: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        spec = custom_spec or SPECS[phase]
+        base_spec = custom_spec or SPECS[phase]
+        spec = self._approach_applied_spec(session_id, base_spec)
         custom_meta = dict(custom_meta or {})
         phase_title = str(
             custom_meta.get("title") or PHASE_TITLES.get(phase, phase)
@@ -1499,6 +1517,10 @@ class ResearchRunner:
         for iteration in itertools.count(start_iteration + 1):
             if max_iter and iteration > max_iter:
                 break
+            # A better approach declared for this phase (now or earlier in the
+            # run) is IN FORCE: its steps replace the default guidance for that
+            # part and its output fields join the required contract.
+            spec = self._approach_applied_spec(session_id, base_spec)
             if self._cancelled:
                 raise _Cancelled()
             if self._pause_requested:
@@ -1573,7 +1595,7 @@ class ResearchRunner:
                 spec=spec,
                 title=phase_title,
                 invented=bool(custom_spec),
-                approach_note=self._approach_note(session_id),
+                approach_note=self._approach_note(session_id, phase),
                 skills=self.skills.list(limit=100),
             )
             user = build_user_prompt(
@@ -1690,7 +1712,7 @@ class ResearchRunner:
                     is_explore = (
                         isinstance(reply.content.get("actions"), list)
                         and bool(reply.content.get("actions"))
-                    )
+                    ) or bool(_better_approach_actions(reply.content))
                     is_control = bool(
                         str(reply.content.get("goto_phase") or "").strip()
                         or reply.content.get("invent_phase")
@@ -1800,9 +1822,27 @@ class ResearchRunner:
             # `remember` action is the mid-phase channel; this is the reply's
             # own optional `memory` key).
             self._capture_memory(session_id, phase, reply.content)
-            # A model-declared better way to do part of the research: recorded
-            # durably and carried in every later prompt of this run.
-            self._capture_better_approach(session_id, phase, reply.content)
+            # A model-declared better way to do ONE part of the research: it
+            # is validated, stored durably as an executable override, and its
+            # own actions (if any) are injected into this reply so they run
+            # RIGHT NOW through the normal action pipeline.
+            override = self._capture_better_approach(session_id, phase, reply.content)
+            if override and override.get("actions"):
+                injected: list[dict[str, Any]] = []
+                for a in override["actions"]:
+                    item = dict(a)
+                    item.setdefault(
+                        "purpose",
+                        f"better approach for {override.get('part') or phase}",
+                    )
+                    injected.append(item)
+                existing_actions = reply.content.get("actions")
+                merged = (
+                    list(existing_actions)
+                    if isinstance(existing_actions, list) else []
+                )
+                merged.extend(injected)
+                reply.content["actions"] = merged
             # Durable per-run token/cost accounting (exposed on the session).
             self._record_model_usage(session_id, reply)
             # Amazon Ads Manager: store whatever ads findings this reply
@@ -5040,46 +5080,92 @@ class ResearchRunner:
         del bucket[:-200]
 
     # ------------------------------------------- better approach + skills
-    def _capture_better_approach(
-        self, session_id: str, phase: str, content: Any
-    ) -> None:
-        """Record a model-declared better way to do one part of the research.
-
-        Additive and never blocking: the override is stored durably and kept
-        in every later prompt of this run. It never removes a phase, a
-        required output field or an evidence gate.
-        """
-        if not isinstance(content, dict):
-            return
-        raw = content.get("better_approach")
-        if not raw:
-            return
-        if isinstance(raw, str):
-            raw = {"approach": raw}
-        if not isinstance(raw, dict):
-            return
-        approach = str(
-            raw.get("approach") or raw.get("method") or raw.get("text") or ""
-        ).strip()
-        if not approach:
-            return
-        part = str(raw.get("part") or raw.get("area") or "").strip()
-        why = str(raw.get("why") or raw.get("reason") or "").strip()
+    def _approach_items(self, session_id: str) -> list[dict[str, Any]]:
+        """Every better approach recorded for this run (durable checkpoint)."""
         try:
             cp = self.checkpoints.get_safe(session_id, "better_approaches")
             items = list((cp.payload or {}).get("items") or []) if cp else []
         except Exception:
             items = []
-        for item in items:
-            if (
-                isinstance(item, dict)
-                and item.get("part") == part
-                and item.get("approach") == approach
-            ):
-                return  # same declared approach already recorded
+        return [i for i in items if isinstance(i, dict)]
+
+    def _approach_applied_spec(self, session_id: str, base_spec: Any) -> Any:
+        """Apply the better approaches that target `base_spec`'s phase.
+
+        The returned spec carries the declared method as the phase guidance
+        and the declared extra output fields in its required contract. The
+        override changes HOW that part is done only: no phase, original
+        field, floor or evidence gate is removed (see app.methodology).
+        """
+        key = str(getattr(base_spec, "key", "") or "")
+        active = [
+            i for i in self._approach_items(session_id)
+            if str(i.get("target") or "") == key
+            and i.get("approach") and (i.get("steps") or i.get("actions"))
+        ]
+        if not active:
+            return base_spec
+        return apply_better_approach_spec(base_spec, active)
+
+    def _capture_better_approach(
+        self, session_id: str, phase: str, content: Any
+    ) -> dict[str, Any] | None:
+        """Validate and record a better method for ONE part of the research.
+
+        Returns the stored override so the caller can run its actions right
+        away; None when absent or rejected. Accepted only with a concrete
+        'why' (necessity) and a concrete procedure ('steps' or 'actions'),
+        at most MAX_BETTER_APPROACHES_PER_RUN per run and once per part.
+        It never removes a phase, a required field or an evidence gate.
+        """
+        if not isinstance(content, dict):
+            return None
+        raw = content.get("better_approach")
+        if not raw:
+            return None
+
+        def _reject(reason: str) -> None:
+            self.events.append(
+                session_id, level="warn", actor="model",
+                action="better_approach_rejected",
+                detail={"phase": phase, "reason": reason[:400]},
+            )
+            self._note_action_result(
+                session_id, "better_approach", None, error=reason
+            )
+
+        try:
+            norm = normalize_better_approach(raw, current_phase=phase)
+        except ValueError as exc:
+            _reject(str(exc))
+            return None
+        items = self._approach_items(session_id)
+        if len(items) >= MAX_BETTER_APPROACHES_PER_RUN:
+            _reject(
+                f"better approach refused: this run already applies "
+                f"{len(items)} (limit {MAX_BETTER_APPROACHES_PER_RUN}) — keep "
+                "a better approach for a part where the default method is "
+                "genuinely not enough"
+            )
+            return None
+        if any(str(i.get("key") or "") == norm["key"] for i in items):
+            _reject(
+                f"better approach refused: one is already in force for "
+                f"{norm['part']!r} — continue with it"
+            )
+            return None
         entry = {
-            "phase": phase, "part": part, "approach": approach,
-            "why": why, "at": iso_now(),
+            "key": norm["key"],
+            "phase": phase,            # the phase where it was declared
+            "target": norm["phase"],   # the phase whose method it changes
+            "part": norm["part"],
+            "approach": norm["approach"],
+            "why": norm["why"],
+            "steps": norm["steps"],
+            "actions": norm["actions"],
+            "output_fields": norm["output_fields"],
+            "pass": self._pass_round(session_id),
+            "at": iso_now(),
         }
         items.append(entry)
         try:
@@ -5091,42 +5177,77 @@ class ResearchRunner:
         self.events.append(
             session_id, level="info", actor="model",
             action="better_approach_recorded",
-            detail={"phase": phase, "part": part[:160],
-                    "approach": approach[:300], "why": why[:300]},
+            detail={
+                "phase": phase, "target": entry["target"],
+                "part": entry["part"][:160],
+                "approach": entry["approach"][:300],
+                "why": entry["why"][:300],
+                "steps": len(entry["steps"]),
+                "actions": len(entry["actions"]),
+                "output_fields": entry["output_fields"],
+            },
         )
         try:
             self.trace.record(
                 session_id, KIND_DISCOVERY,
-                f"Declared a better approach for {part or 'part of this phase'}: "
-                f"{approach[:160]}"
-                + (f" — because {why[:120]}" if why else ""),
+                f"Better approach APPLIED for {entry['part']}: "
+                f"{entry['approach'][:160]}"
+                + (f" — because {entry['why'][:120]}" if entry["why"] else "")
+                + (
+                    f" · +{len(entry['actions'])} action(s) run now"
+                    if entry["actions"] else ""
+                ),
             )
         except Exception:
             pass
+        self._note_action_result(
+            session_id, "better_approach",
+            type("R", (), {
+                "ok": True,
+                "summary": (
+                    f"better approach APPLIED to {entry['target'] or phase} — "
+                    f"{entry['part']}: its steps replace the default guidance "
+                    "for that part"
+                    + (
+                        f"; extra required field(s): "
+                        f"{', '.join(entry['output_fields'])}"
+                        if entry["output_fields"] else ""
+                    )
+                    + (
+                        f"; {len(entry['actions'])} action(s) run now"
+                        if entry["actions"] else ""
+                    )
+                ),
+            })(),
+        )
+        return entry
 
-    def _approach_note(self, session_id: str) -> str:
-        """Prompt block: every better approach declared so far this run."""
-        try:
-            cp = self.checkpoints.get_safe(session_id, "better_approaches")
-            items = list((cp.payload or {}).get("items") or []) if cp else []
-        except Exception:
-            items = []
+    def _approach_note(self, session_id: str, phase: str = "") -> str:
+        """Prompt block: every better approach in force in this run."""
+        items = [i for i in self._approach_items(session_id) if i.get("approach")]
         if not items:
             return ""
         lines = [
-            "BETTER APPROACHES ACTIVE IN THIS RUN (declared by you because the "
-            "default way was not the best way for that part — keep using them; "
-            "no phase, output field or evidence gate is removed by them):"
+            "BETTER APPROACHES IN FORCE IN THIS RUN (declared by you because "
+            "the default method was not enough for that part. For its target "
+            "phase the runner replaces the default guidance with its steps "
+            "and adds its output fields to the required contract; no phase, "
+            "field or evidence gate is removed):"
         ]
         for item in items:
-            if not isinstance(item, dict):
-                continue
-            head = f"- [{item.get('phase') or 'research'}] "
+            target = str(item.get("target") or item.get("phase") or "")
+            tag = "IN FORCE HERE" if phase and target == phase else f"for {target or 'research'}"
+            head = f"- [{tag}] "
             if item.get("part"):
                 head += f"{item['part']}: "
             head += str(item.get("approach") or "")
             if item.get("why"):
                 head += f" (because {item['why']})"
+            steps = [s for s in (item.get("steps") or []) if str(s).strip()]
+            if steps:
+                head += " Steps: " + "; ".join(
+                    f"{i}. {s}" for i, s in enumerate(steps, 1)
+                )
             lines.append(head)
         return "\n".join(lines)
 

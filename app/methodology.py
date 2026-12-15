@@ -769,6 +769,188 @@ def normalize_invented_phase(raw: Any) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
+# Better approaches (an executable override for ONE part of the research)
+# --------------------------------------------------------------------------- #
+
+# A better approach is not a note: it is an override the runner APPLIES.
+# It carries the method (steps) for one named part, optional actions the
+# runner executes right away, and optional extra output fields the targeted
+# phase must then produce. It never removes a phase, a required field or an
+# evidence gate — it only changes HOW that one part is done. To keep it to
+# genuinely necessary cases, a run accepts only a few and only one per part.
+MAX_BETTER_APPROACHES_PER_RUN = 3
+
+_BETTER_APPROACH_FORBIDDEN_KEYS: tuple[str, ...] = (
+    "drop_phases", "skip_phases", "drop_fields", "remove_fields",
+    "skip_fields", "ignore_gates", "bypass_gates",
+)
+
+
+def _approach_slug(text: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", str(text or "").lower()).strip("_")
+    return slug[:48] or "part"
+
+
+def normalize_better_approach(
+    raw: Any, *, current_phase: str = ""
+) -> dict[str, Any]:
+    """Validate the model's `better_approach` request.
+
+    Required: 'approach' (the better method), 'why' (why it is necessary),
+    and a concrete 'steps' list or 'actions' list that carries it out. Optional:
+    'part' (which part of the research), 'phase' (which phase it targets;
+    defaults to the phase where it is declared), 'output_fields' (extra
+    fields the targeted phase must now emit). Raises ValueError when unusable.
+    """
+    if isinstance(raw, str):
+        raw = {"approach": raw}
+    if not isinstance(raw, dict):
+        raise ValueError(
+            "better_approach must be an object with 'part', 'approach', 'why' "
+            "and 'steps' or 'actions'"
+        )
+    forbidden = [
+        k for k in _BETTER_APPROACH_FORBIDDEN_KEYS if raw.get(k)
+    ]
+    if forbidden:
+        raise ValueError(
+            "a better approach may not drop a phase, a required field or an "
+            f"evidence gate ({', '.join(forbidden)}) — it may only improve HOW "
+            "a part is done"
+        )
+    approach = " ".join(
+        str(raw.get("approach") or raw.get("method") or raw.get("text") or "").split()
+    )
+    if not approach:
+        raise ValueError("better_approach needs a non-empty 'approach'")
+    why = " ".join(
+        str(
+            raw.get("why") or raw.get("reason") or raw.get("necessary_because")
+            or raw.get("necessity") or ""
+        ).split()
+    )
+    if not why:
+        raise ValueError(
+            "better_approach needs 'why': state why the default method is not "
+            "enough for this part and the change is necessary"
+        )
+    steps_raw = raw.get("steps")
+    if steps_raw is None:
+        steps_raw = raw.get("procedure") or raw.get("instructions") or []
+    if isinstance(steps_raw, str):
+        steps_raw = [
+            ln.strip(" -*•\t") for ln in steps_raw.splitlines()
+            if ln.strip(" -*•\t")
+        ]
+    if not isinstance(steps_raw, list):
+        steps_raw = []
+    steps = [
+        " ".join(str(s).split()) for s in steps_raw if str(s).strip()
+    ][:12]
+    actions_raw = raw.get("actions")
+    if not isinstance(actions_raw, list):
+        actions_raw = []
+    actions = [
+        dict(a) for a in actions_raw
+        if isinstance(a, dict) and str(a.get("action") or "").strip()
+    ][:12]
+    if not steps and not actions:
+        raise ValueError(
+            "better_approach needs a concrete way to carry it out: 'steps' "
+            "(the procedure for that part) or 'actions' (actions to run now)"
+        )
+    fields_raw = raw.get("output_fields") or raw.get("fields") or []
+    if isinstance(fields_raw, str):
+        fields_raw = re.split(r"[,\n]", fields_raw)
+    if not isinstance(fields_raw, list):
+        fields_raw = []
+    output_fields: list[str] = []
+    for f in fields_raw:
+        clean = re.sub(r"[^a-zA-Z0-9_]+", "_", str(f).strip()).strip("_")[:40]
+        if clean and clean not in output_fields:
+            output_fields.append(clean)
+    target = str(
+        raw.get("phase") or raw.get("for_phase") or raw.get("applies_to") or ""
+    ).strip()
+    if target not in PHASE_ORDER:
+        target = current_phase if current_phase else ""
+    part = " ".join(
+        str(
+            raw.get("part") or raw.get("area") or raw.get("part_of_research")
+            or PHASE_TITLES.get(target, target or "research")
+        ).split()
+    )[:160]
+    key = f"{target or 'run'}:{_approach_slug(part)}"
+    return {
+        "key": key,
+        "part": part,
+        "phase": target,
+        "approach": approach[:1200],
+        "why": why[:800],
+        "steps": steps,
+        "actions": actions,
+        "output_fields": output_fields[:8],
+    }
+
+
+def apply_better_approach_spec(
+    spec: PhaseSpec, overrides: list[dict[str, Any]] | None
+) -> PhaseSpec:
+    """Apply declared better approaches to a phase's spec (additive only).
+
+    For each override targeting this phase the default guidance is replaced
+    by the declared method (its approach and steps), and the override's
+    output_fields are ADDED to the phase's required contract so the runner's
+    gate enforces that the method was really carried out. Nothing is removed:
+    allowed actions, primary floor, min evidence and every original required
+    field stay exactly as they were.
+    """
+    items = [o for o in (overrides or []) if isinstance(o, dict)]
+    if not items:
+        return spec
+    blocks: list[str] = []
+    extra: list[str] = []
+    for o in items:
+        lines = [
+            "BETTER APPROACH IN FORCE for this part — you declared this method "
+            "necessary here, and the runner is applying it IN PLACE OF the "
+            "default method for this part ONLY.",
+            f"Part: {o.get('part') or spec.key}",
+            f"Method: {o.get('approach')}",
+            f"Why it is necessary: {o.get('why')}",
+        ]
+        steps = [s for s in (o.get("steps") or []) if str(s).strip()]
+        if steps:
+            lines.append("Carry out these steps:")
+            lines.extend(f"  {i}. {s}" for i, s in enumerate(steps, 1))
+        for f in o.get("output_fields") or []:
+            if f not in spec.output_contract and f not in extra:
+                extra.append(f)
+        blocks.append("\n".join(lines))
+    tail = (
+        "This changes HOW this part is done and nothing else: every "
+        "prescribed phase still runs, every required output field is still "
+        "owed"
+        + (f" — including {', '.join(extra)}" if extra else "")
+        + ", and every claim still needs captured evidence ids. Never invent "
+        "a figure."
+    )
+    guidance = (
+        "\n\n".join(blocks)
+        + "\n\n"
+        + tail
+        + "\n\nDefault guidance for the rest of this phase (the better "
+        "approach above replaces it for the part it names): "
+        + spec.guidance
+    )
+    return replace(
+        spec,
+        guidance=guidance,
+        output_contract=tuple(spec.output_contract) + tuple(extra),
+    )
+
+
+# --------------------------------------------------------------------------- #
 # Opportunity contract
 # --------------------------------------------------------------------------- #
 
@@ -982,6 +1164,17 @@ class Methodology:
                     "The model may invent extra phases at runtime with "
                     "'invent_phase'. They add work on top of the nine "
                     "prescribed phases and never replace one."
+                ),
+            },
+            "better_approaches": {
+                "max_per_run": MAX_BETTER_APPROACHES_PER_RUN,
+                "note": (
+                    "The model may declare a better method for ONE part with "
+                    "'better_approach'. The runner executes its actions at "
+                    "once and applies its steps as the method for that part "
+                    "(replacing the default guidance there and adding its "
+                    "output fields to that phase's contract). No phase, field "
+                    "or evidence gate is removed."
                 ),
             },
             "phases_allowing_external": list(PHASES_ALLOWING_EXTERNAL),
