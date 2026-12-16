@@ -287,12 +287,18 @@ def page_supports_ui(page: Any) -> bool:
     """True when this object behaves like a real Playwright page.
 
     Simple test doubles only implement title()/url; those keep the legacy
-    direct-open test path. Every real browser page has locator, keyboard and
-    evaluate, and always takes the human path.
+    direct-open test path. Every real browser page has locator, evaluate and a
+    keyboard object with type/press (``keyboard`` is a property, not a method).
     """
-    return all(
-        callable(getattr(page, name, None))
-        for name in ("locator", "keyboard", "evaluate")
+    if not callable(getattr(page, "locator", None)):
+        return False
+    if not callable(getattr(page, "evaluate", None)):
+        return False
+    keyboard = getattr(page, "keyboard", None)
+    return (
+        keyboard is not None
+        and callable(getattr(keyboard, "type", None))
+        and callable(getattr(keyboard, "press", None))
     )
 
 

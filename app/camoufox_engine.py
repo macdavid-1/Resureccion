@@ -29,11 +29,17 @@ from app.proxy_spec import parse_proxy_spec, proxy_server_url
 
 
 def _has_camoufox_install(cache_home: str) -> bool:
-    """True when ``cache_home`` holds a camoufox download (any layout)."""
-    root = Path(cache_home) / "camoufox"
+    """True when ``cache_home`` holds a Camoufox/Camoucat download (any layout)."""
+    base = Path(cache_home)
     # Current layout: <cache>/camoufox/browsers/<repo>/<version>/. Also
-    # accept the legacy flat layout (version.json at the root).
-    return (root / "browsers").is_dir() or (root / "version.json").is_file()
+    # accept the legacy flat layout (version.json at the root). Newer
+    # Camoufox releases are distributed as Camoucat and fetch into
+    # <cache>/camoucat, so check that folder too.
+    for folder in ("camoufox", "camoucat"):
+        root = base / folder
+        if (root / "browsers").is_dir() or (root / "version.json").is_file():
+            return True
+    return False
 
 
 def addons_supported(path: Path | None = None) -> bool | None:
@@ -264,6 +270,33 @@ def stable_fingerprint_path(config: Config) -> Path:
     return config.browser_profiles_dir / "kdspy_fingerprint.json"
 
 
+class _AttrDict(dict):
+    """Dict fingerprint that also supports attribute access.
+
+    Camoucat (the new Camoufox package) returns a plain dict from
+    generate_fingerprint, while older browserforge fingerprints are objects.
+    Keeping it a dict lets the engine consume it natively; attribute access
+    keeps existing callers and tests working.
+    """
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        self[name] = value
+
+
+def _attrify(value: Any) -> Any:
+    if isinstance(value, dict):
+        return _AttrDict({k: _attrify(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return [_attrify(v) for v in value]
+    return value
+
+
 def _load_cached_fingerprint(path: Path) -> Fingerprint | dict[str, Any] | None:
     """Read the cached fingerprint and fully re-type its nested dataclasses.
 
@@ -295,6 +328,9 @@ def _load_cached_fingerprint(path: Path) -> Fingerprint | dict[str, Any] | None:
     nav, screen, card = data.get("navigator"), data.get("screen"), data.get("videoCard")
     if not isinstance(nav, dict) or not isinstance(screen, dict):
         return None  # corrupt/partial cache → regenerate cleanly
+    if native:
+        # Engine-native dict schema: keep it as-is (still attribute-readable).
+        return _attrify(data)
     try:
         navigator = NavigatorFingerprint(**nav)
         fp_screen = ScreenFingerprint(**screen)
@@ -336,11 +372,12 @@ def _generate_identity_fingerprint() -> Fingerprint | dict[str, Any]:
     errors: list[str] = []
     for candidate in (*order, list(DEFAULT_OS_CHOICES), None):
         try:
-            return (
+            fp = (
                 generate_fingerprint()
                 if candidate is None
                 else generate_fingerprint(os=candidate)
             )
+            return fp if is_dataclass(fp) else _attrify(fp)
         except Exception as exc:  # engine API drift — try the next form
             errors.append(f"{candidate!r}: {exc}")
     raise RuntimeError(

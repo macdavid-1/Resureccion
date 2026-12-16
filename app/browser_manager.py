@@ -37,7 +37,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
-from app import amazon_location, camoufox_engine, privacy
+from app import amazon_location, camoufox_engine, model_browser, privacy
 from app.browser_store import BrowserEvidenceStore
 from app.config import Config
 from app.kdspy import KDSpyManager
@@ -291,6 +291,27 @@ _OVERLAY_HIDE_JS = r"""() => {
     }
   }
   return hidden;
+}"""
+
+# Amazon's soft bot wall (datacenter/incognito IPs): a small page whose whole
+# purpose is "Click the button below to continue shopping". It is not a
+# captcha to solve; clicking its own button sets the session cookies and lands
+# on the real page. Incognito research meets it often, so every navigation
+# passes it by clicking like a person.
+_SOFT_WALL_JS = r"""() => {
+  const text = ((document.body && document.body.innerText) || '').toLowerCase();
+  return text.includes('click the button below to continue shopping') ||
+         !!document.querySelector("form[action*='validateCaptcha']");
+}"""
+
+# Wait until a navigation has produced either the real marketplace header or the
+# "Continue shopping" wall. Checking immediately after domcontentloaded saw an
+# empty body and skipped the wall, so later steps ran on the wrong page.
+_ENTRY_SETTLE_JS = r"""() => {
+  if (document.querySelector('#nav-search, #twotabsearchtextbox, #nav-global-location-popover-link')) return true;
+  const text = ((document.body && document.body.innerText) || '').toLowerCase();
+  return text.includes('click the button below to continue shopping') ||
+         !!document.querySelector("form[action*='validateCaptcha']");
 }"""
 
 # Installed on every page/context as an init script: a MutationObserver that
@@ -990,6 +1011,9 @@ class BrowserManager:
             # Never leave a half-navigated page behind.
             await self.close_page(page)
             raise
+        # Pass Amazon's "Continue shopping" soft wall before anything reads
+        # the page; incognito profiles meet it on first entry.
+        await self._pass_soft_wall(page)
         # Dismiss blocking overlays BEFORE any auth classification,
         # extraction or screenshot: the shipping-country tooltip otherwise
         # covers the search-result count and steals the first click.
@@ -1089,6 +1113,9 @@ class BrowserManager:
             target = await self._goto_resilient(page, url)
         except PlaywrightError as exc:  # pragma: no cover - defensive
             raise BrowserManagerError(f"navigation failed: {exc}") from exc
+        # The incognito first visit often lands on Amazon's "Continue
+        # shopping" soft wall. Click its button before anything else.
+        await self._pass_soft_wall(target)
         # Overlays belong to the page, not to an action: dismiss on EVERY
         # navigation so the interstitial is gone before the model's first
         # look at the results page — including a run resumed mid-phase, which
@@ -1099,6 +1126,64 @@ class BrowserManager:
             pass
         await self._pin_market_location(target, url)
         return target
+
+    async def _pass_soft_wall(self, page: Any) -> bool:
+        """Click through Amazon's "Continue shopping" soft wall when shown.
+
+        The wall is a normal page with one submit button; clicking it sets the
+        session cookies and loads the real marketplace page. Uses the human
+        pointer helper so the click has ordinary movement and pauses. Returns
+        True when a wall was clicked; never raises (best-effort hygiene).
+        """
+        try:
+            await page.wait_for_function(_ENTRY_SETTLE_JS, timeout=10000)
+        except Exception:
+            pass
+        try:
+            if not await page.evaluate(_SOFT_WALL_JS):
+                return False
+        except Exception:
+            return False
+        for _attempt in range(2):
+            clicked = False
+            try:
+                await model_browser.click(page, "Continue shopping")
+                clicked = True
+            except Exception:
+                try:
+                    btn = page.locator(
+                        "form[action*='validateCaptcha'] button[type='submit'], "
+                        "form[action*='validateCaptcha'] input[type='submit']"
+                    ).first
+                    if await btn.count():
+                        await btn.click(timeout=6000)
+                        clicked = True
+                except Exception:
+                    clicked = False
+            if not clicked:
+                return False
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=15000)
+            except Exception:
+                pass
+            try:
+                await page.wait_for_selector(
+                    "#nav-search, #twotabsearchtextbox, #nav-global-location-popover-link",
+                    timeout=10000,
+                )
+            except Exception:
+                pass
+            try:
+                await page.wait_for_timeout(600)
+            except Exception:
+                pass
+            try:
+                still = await page.evaluate(_SOFT_WALL_JS)
+            except Exception:
+                return True
+            if not still:
+                return True
+        return False
 
     async def _goto_resilient(self, page: Any, url: str) -> Any:
         """page.goto wrapped in the full egress-recovery ladder.
