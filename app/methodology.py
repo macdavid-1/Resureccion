@@ -273,10 +273,11 @@ EVIDENCE_ACTIONS: tuple[str, ...] = ("read_evidence",)
 
 # The model's own browser surface — available in EVERY phase (a researcher
 # that can only look where the orchestrator predicted cannot chase what it
-# finds). These are real Playwright operations on a real, persistent page:
-# any URL, any element, typing, keys, scrolling, hovering, selects, arbitrary
-# JavaScript, waits, history and reloads. 'browser' is the generic escape
-# hatch for the same operations by name.
+# finds). These are real Playwright operations on a real page. Inside an
+# Amazon marketplace the model moves only by clicking, typing and scrolling:
+# 'navigate' is limited to entering a market home once, switching to a
+# different marketplace domain, or opening a non-Amazon external page.
+# 'browser' is the generic escape hatch for the same operations by name.
 BROWSER_ACTIONS: tuple[str, ...] = (
     "navigate", "click", "type", "press", "scroll", "hover",
     "select_option", "evaluate", "wait_for", "go_back", "go_forward",
@@ -325,8 +326,9 @@ SPECS: dict[str, PhaseSpec] = {
             "Generate a BROAD pool of market signals. The keywords and "
             "phrases are YOURS to find — mine Amazon's own search box (type a "
             "partial phrase, read the suggestions, then extend the ones that "
-            "complete to something real; the `autocomplete` action does the "
-            "same against the completion API), read KDSpy's keyword panel on "
+            "complete to something real; the `autocomplete` action types the "
+            "phrase into the real search box and can queue several phrases "
+            "with `queries`), read KDSpy's keyword panel on "
             "a search page, and search each promising phrase to read Amazon's "
             "printed total. Seed autocomplete with TARGETED phrases only — a "
             "reader plus a situation — never a broad topic or a format word; "
@@ -351,7 +353,7 @@ SPECS: dict[str, PhaseSpec] = {
             "subcategories, promising books, their reviews, searches and "
             "adjacent categories. Go as deep as the leads pay and stop when "
             "they stop: no fixed order, depth or count. Use browser actions "
-            "(click, navigate, evaluate, scroll) and open_category, open_product, "
+            "(click, type, scroll, evaluate — never direct Amazon URLs) and open_category, open_product, "
             "read_reviews and search_marketplace whenever the evidence points "
             "somewhere. External sources (forums, "
             "Google suggestions, Goodreads) are a SECOND wave only: use them "

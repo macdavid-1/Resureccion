@@ -63,7 +63,7 @@ GROUNDING (the same law as the report)
 
 ACTIONS YOU CAN RUN (args are plain JSON; marketplace defaults to the run's plan)
 - search_marketplace {query, marketplace?} — Books-department search; returns the printed total and results.
-- autocomplete {query, marketplace?} — Amazon's search suggestions for a targeted phrase (a generic seed is refused).
+- autocomplete {query | queries[], marketplace?} — types targeted phrase(s) into Amazon's real search box; queue several with `queries`, each waits for the Shopperwords suggestion expander, takes a screenshot, and all batch screenshots are attached in order to your next call (a generic seed is refused).
 - open_product {asin, marketplace?} — one book's page: price, BSR, rating, review count, publication data.
 - read_reviews {asin, max_reviews?} — real customer reviews, with a screenshot of the review section.
 - related_products {asin, marketplace?} / bestsellers {path?} / new_releases {path?} / open_category {path}
@@ -72,7 +72,7 @@ ACTIONS YOU CAN RUN (args are plain JSON; marketplace defaults to the run's plan
 - google_suggest {query} / forum_search {query} / goodreads_check {query} — external demand signals (mid-research only by methodology; free here).
 - capture_evidence {note} — record what is on screen as evidence (a screenshot plus a note).
 - record_observation {content} — note something about the market that has no field of its own.
-- navigate {url} / click {selector?|text?} / type {selector, text} / press {key} / scroll {direction?, amount?} / hover {selector?|text?} / select_option {selector, value} / evaluate {script} / wait_for {selector?, seconds?} / go_back / go_forward / reload / screenshot — direct browser control when the structured actions do not fit.
+- navigate {url} / click {selector?|text?} / type {selector, text} / press {key} / scroll {direction?, amount?} / hover {selector?|text?} / select_option {selector, value} / evaluate {script} / wait_for {selector?, seconds?} / go_back / go_forward / reload / screenshot — direct browser control when the structured actions do not fit. Inside an Amazon marketplace use ONLY clicks, typing and scrolling (and search-box autocomplete); `navigate` is limited to entering a market home once, switching to a different marketplace domain, or opening a non-Amazon page. Research is incognito; read_reviews alone uses the persistent profile.
 - browser {action: open|close|status} — the browser session itself.
 """
 
@@ -723,11 +723,18 @@ class MiniSessionService:
         from app.marketplace import resolve_plan, select_auto
         from app.research_runner import _RunnerAuth
 
+        research_browser = (
+            getattr(self.st, "research_browser", None)
+            or self.st.browser_manager
+        )
+        persistent_browser = (
+            getattr(self.st, "browser_manager", None) or research_browser
+        )
         executor = ActionExecutor(
             self.st.config,
-            self.st.browser_manager,
+            research_browser,
             EvidenceCollector(
-                self.st.browser_manager,
+                research_browser,
                 self.st.browser_evidence,
                 self.st.artifacts,
                 live_view=getattr(self.st, "live_view", None),
@@ -736,10 +743,11 @@ class MiniSessionService:
                 ),
             ),
             _RunnerAuth(
-                self.st.config, self.st.browser_manager,
+                self.st.config, research_browser,
                 self.st.browser_auth, self.st.login_windows,
             ),
             self.st.events,
+            persistent_browser=persistent_browser,
         )
         session = self.st.sessions.require(session_id)
         if session.marketplaces:

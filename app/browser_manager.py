@@ -30,7 +30,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import time
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -509,6 +511,9 @@ class BrowserStatus:
     # it could not be pinned — visible instead of silently serving NGN prices.
     location_note: str | None = None
     location_text: str | None = None
+    # True for the disposable, no-cookies research context ("incognito").
+    incognito: bool = False
+    suggestion_expander_loaded: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -528,6 +533,8 @@ class BrowserStatus:
             "engine_note": self.engine_note,
             "egress_mode": self.egress_mode,
             "egress_note": self.egress_note,
+            "incognito": self.incognito,
+            "suggestion_expander_loaded": self.suggestion_expander_loaded,
         }
 
 
@@ -543,20 +550,31 @@ class BrowserManager:
         book_scout: Any = None,
         *,
         profile: str = "kdspy",
+        suggestion_expander: Any = None,
+        incognito: bool = False,
     ) -> None:
         self.config = config
         self.kdspy = kdspy
         # Scrivy Book Scout (BSR on search results) — optional so a bare
         # manager (tests, scripts) keeps working; both add-ons load together.
         self.book_scout = book_scout
+        # Shopperwords: the hardcoded, no-login Amazon suggestion expander.
+        self.suggestion_expander = suggestion_expander
         self.evidence = evidence
         self.relay = relay
-        # Each manager owns ONE persistent profile directory. The research
-        # browser uses "kdspy"; User 1's isolated browser uses "user1" —
-        # different directories mean different cookies, logins and licenses,
-        # which is exactly the isolation the owner asked for.
+        # Each manager owns ONE profile directory. The research browser uses
+        # "kdspy"; User 1's isolated browser uses "user1". When incognito=True
+        # every launch gets a brand-new disposable directory that is deleted
+        # on teardown: no cookies, history or signed-in state survive, and it
+        # never shares the persistent kdspy profile.
+        self.incognito = bool(incognito)
         self.profile_name = profile or "kdspy"
-        self.profile_dir = config.browser_profiles_dir / self.profile_name
+        if self.incognito:
+            self.profile_dir = config.browser_profiles_dir / (
+                f"incognito-{uuid.uuid4().hex[:12]}"
+            )
+        else:
+            self.profile_dir = config.browser_profiles_dir / self.profile_name
         self._playwright: Any = None
         self._context: Any = None
         # Camoufox engine handle (the AsyncCamoufox context manager) — it owns
@@ -593,6 +611,7 @@ class BrowserManager:
         self._crash_count = 0
         self._kdspy_extension_id: str | None = None
         self._book_scout_extension_id: str | None = None
+        self._suggestion_expander_extension_id: str | None = None
         self._idle_task: asyncio.Task | None = None
         # Amazon's delivery location is pinned once per launch: the profile is
         # persistent, so later launches normally inherit it, and retrying on
@@ -642,6 +661,8 @@ class BrowserManager:
             egress_note=self._egress_note,
             location_note=self._location_note,
             location_text=self._location_text,
+            incognito=self.incognito,
+            suggestion_expander_loaded=self._suggestion_expander_extension_id is not None,
         )
 
     # --------------------------------------------------------------- lifecycle
@@ -663,6 +684,12 @@ class BrowserManager:
             self._location_note = None
             self._location_text = None
             self._market_prefs_domains = set()
+            if self.incognito:
+                # Fresh disposable directory per launch: true incognito for
+                # research — no cookie, storage or login from an earlier run.
+                self.profile_dir = self.config.browser_profiles_dir / (
+                    f"incognito-{uuid.uuid4().hex[:12]}"
+                )
             self.profile_dir.mkdir(parents=True, exist_ok=True)
             # A Firefox profile lock left by a crashed browser ("Camoufox is
             # already running, but is not responding") bricks every later
@@ -783,6 +810,10 @@ class BrowserManager:
             for path in self.book_scout.firefox_addon_args():
                 if path not in args:
                     args.append(path)
+        if self.suggestion_expander is not None:
+            for path in self.suggestion_expander.firefox_addon_args():
+                if path not in args:
+                    args.append(path)
         return args
 
     def _validate_addons_on_camoufox(self) -> None:
@@ -799,6 +830,7 @@ class BrowserManager:
         for mgr, attr in (
             (self.kdspy, "_kdspy_extension_id"),
             (self.book_scout, "_book_scout_extension_id"),
+            (self.suggestion_expander, "_suggestion_expander_extension_id"),
         ):
             if mgr is None or not mgr.firefox_addon_is_configured():
                 setattr(self, attr, None)
@@ -838,6 +870,14 @@ class BrowserManager:
             self._playwright = None
         self._kdspy_extension_id = None
         self._book_scout_extension_id = None
+        self._suggestion_expander_extension_id = None
+        if self.incognito:
+            # A disposable profile is deleted the moment its browser closes,
+            # so research never leaves cookies or history behind.
+            try:
+                shutil.rmtree(self.profile_dir, ignore_errors=True)
+            except Exception:
+                pass
 
     async def shutdown(self) -> None:
         """Explicit stop (app shutdown or owner request)."""

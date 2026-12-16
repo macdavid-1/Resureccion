@@ -464,6 +464,18 @@ class Config:
         # path warm well inside the tightest of those. 0 disables.
         self.browser_keepalive_seconds = max(0, min(_int_env("BROWSER_KEEPALIVE_SECONDS", 45), 600))
         self.browser_default_timeout_seconds = _int_env("BROWSER_DEFAULT_TIMEOUT_SECONDS", 45)
+        # Autocomplete queue: how many phrases one action may type into the
+        # search box, and how long to wait for the expander + suggestions.
+        self.autocomplete_max_queries = max(1, _int_env("AUTOCOMPLETE_MAX_QUERIES", 24))
+        self.autocomplete_suggestion_timeout_seconds = max(
+            3, _int_env("AUTOCOMPLETE_SUGGESTION_TIMEOUT_SECONDS", 25)
+        )
+        # Human-like typing delay range for search queries (ms).
+        self.browser_type_delay_min_ms = max(0, _int_env("BROWSER_TYPE_DELAY_MIN_MS", 55))
+        self.browser_type_delay_max_ms = max(
+            self.browser_type_delay_min_ms,
+            _int_env("BROWSER_TYPE_DELAY_MAX_MS", 140),
+        )
         self.browser_navigation_timeout_seconds = _int_env("BROWSER_NAV_TIMEOUT_SECONDS", 60)
         self.browser_max_open_pages = _int_env("BROWSER_MAX_OPEN_PAGES", 4)
         # Firefox content processes (dom.ipc.processCount). Each one is a few
@@ -562,6 +574,32 @@ class Config:
             os.environ.get(
                 "BOOK_SCOUT_BUNDLED_XPI",
                 str(Path(__file__).resolve().parent.parent / "vendor" / "scrivy-book-scout.xpi"),
+            )
+        ).expanduser()
+        # Shopperwords: the Firefox Amazon/eBay suggestion expander. It needs
+        # no login and is hardcoded (bundled XPI + pinned AMO URL), so it is
+        # always present in the research browser. The autocomplete action
+        # waits for its shadow-root panel before every screenshot.
+        self.suggestion_expander_firefox_path = Path(
+            os.environ.get(
+                "SUGGESTION_EXPANDER_FIREFOX_PATH",
+                str(self.data_dir / "extensions" / "sw-amazon-suggestion-expander"),
+            )
+        ).expanduser()
+        self.suggestion_expander_amo_url = os.environ.get(
+            "SUGGESTION_EXPANDER_AMO_URL",
+            (
+                "https://addons.mozilla.org/firefox/downloads/file/5263551/"
+                "sw_amazon_suggestion_expander-0.3.0.xpi"
+            ),
+        ).strip()
+        self.suggestion_expander_expected_min_version = os.environ.get(
+            "SUGGESTION_EXPANDER_EXPECTED_MIN_VERSION", "0.3.0"
+        ).strip()
+        self.suggestion_expander_bundled_xpi = Path(
+            os.environ.get(
+                "SUGGESTION_EXPANDER_BUNDLED_XPI",
+                str(Path(__file__).resolve().parent.parent / "vendor" / "sw-amazon-suggestion-expander.xpi"),
             )
         ).expanduser()
         self.kdspy_amo_url = os.environ.get(

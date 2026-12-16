@@ -50,6 +50,10 @@ from app.thoughts import STATUS_DONE, STATUS_FAILED, ThoughtStore
 # blow up a request payload.
 MAX_REFERENCE_IMAGES_PARTS = 6
 
+# Cap on browser screenshots attached to one model call, including a queued
+# autocomplete batch (one screenshot per typed phrase).
+MAX_SCREENSHOT_IMAGES_PARTS = 24
+
 # A reply cut off at max_tokens (`finish_reason: "length"`) is retried once
 # with double the room, up to this ceiling. Synthesis output (ten full
 # opportunity dossiers) and adversarial verdict tables are the calls most
@@ -338,6 +342,7 @@ class ModelClient:
         expect_fields: tuple[str, ...] = (),
         max_retries: int = 4,
         screenshot_png: bytes | None = None,
+        extra_screenshots_png: list[bytes] | None = None,
         reference_images: list[bytes] | None = None,
         label: str = "Thinking",
         text_mode: bool = False,
@@ -380,7 +385,7 @@ class ModelClient:
         # exists precisely to look at the image, so MODEL_VISION_ENABLED must
         # not silently blind it.
         if (force_vision or self.config.model_vision_enabled) and (
-            screenshot_png or reference_images
+            screenshot_png or extra_screenshots_png or reference_images
         ):
             parts: list[dict[str, Any]] = [{"type": "text", "text": user}]
             if screenshot_png:
@@ -388,6 +393,16 @@ class ModelClient:
                     "type": "image_url",
                     "image_url": {
                         "url": "data:image/png;base64," + base64.b64encode(screenshot_png).decode("ascii"),
+                        "detail": "auto",
+                    },
+                })
+            for png in (extra_screenshots_png or [])[:MAX_SCREENSHOT_IMAGES_PARTS]:
+                if not png:
+                    continue
+                parts.append({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": "data:image/png;base64," + base64.b64encode(png).decode("ascii"),
                         "detail": "auto",
                     },
                 })

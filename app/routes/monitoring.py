@@ -284,7 +284,12 @@ async def live_stream(session_id: str, request: Request) -> Response:
             if await request.is_disconnected():
                 break
             try:
-                png = await st.browser_manager.live_screenshot(session_id)
+                live_browser = (
+                    getattr(st, "research_browser", None) or st.browser_manager
+                )
+                png = await live_browser.live_screenshot(session_id)
+                if not png and live_browser is not st.browser_manager:
+                    png = await st.browser_manager.live_screenshot(session_id)
                 if png:
                     from app.live_view import downscale_jpeg
 

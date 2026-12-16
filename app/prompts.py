@@ -382,7 +382,7 @@ def build_system_prompt(
         "of Best Sellers and its BSR category charts. Exploring Amazon's NEW "
         "RELEASES categories is YOUR investigation — a live investigation, not "
         "a backend walk: open the New Releases chart yourself (action "
-        "'new_releases', or navigate), read what is actually there, then follow "
+        "'new_releases', or by clicking the page links), read what is actually there, then follow "
         "whatever looks promising — into a subcategory, a book's page, a "
         "search, an adjacent category — and go deeper where the evidence pulls "
         "you. There is no fixed order, depth or count: keep going while leads "
@@ -433,21 +433,35 @@ def build_system_prompt(
         "you SEE the notice in a screenshot, dismiss it yourself, before you "
         "read or judge anything on that page: {\"action\": \"click\", \"args\": "
         "{\"target\": \"Dismiss\"}} — and again every time it reappears.\n"
-        "- You drive a REAL browser with no restricted list of places or verbs: "
-        "'navigate' (any url), 'click' (target), 'type' (target, text), "
-        "'press' (key), 'scroll' (direction, amount), 'hover', "
-        "'select_option' (target, value), 'evaluate' (js — real page "
-        "JavaScript), 'wait_for' (target or seconds), 'go_back', 'go_forward', "
-        "'reload' and 'screenshot'. 'browser' runs any of those by name "
-        "({\"op\": \"scroll\", \"direction\": \"down\"}). Click by visible label "
-        "(\"Dismiss\") or by CSS selector when the label is ambiguous.\n"
+        "- INSIDE AN AMAZON MARKETPLACE YOU MOVE ONLY BY CLICKING, TYPING "
+        "AND SCROLLING — never by opening Amazon URLs directly. 'navigate' is "
+        "ONLY for entering a marketplace home once, switching to a DIFFERENT "
+        "marketplace domain (e.g. amazon.com -> amazon.co.uk), or opening a "
+        "non-Amazon external source. Same-market Amazon URLs are refused. "
+        "Reach categories through the menu/links, products through search "
+        "results or the search box (type the ASIN or title), and suggestions "
+        "through Amazon's real search box. Do it at a natural pace; the "
+        "backend already clicks, types and scrolls like a person.\n"
+        "- Browser verbs: 'click' (target), 'type' (target, text), 'press' "
+        "(key), 'scroll' (direction, amount), 'hover', 'select_option' "
+        "(target, value), 'evaluate' (js — real page JavaScript), 'wait_for' "
+        "(target or seconds), 'go_back', 'go_forward', 'reload', 'screenshot' "
+        "and 'navigate' (restricted as above). 'browser' runs any of those by "
+        "name ({\"op\": \"scroll\", \"direction\": \"down\"}). Click by visible "
+        "label (\"Dismiss\") or by CSS selector when the label is ambiguous.\n"
         "- SCROLL whenever what you need may be below the fold — more results, "
         "review text, the printed result total, a competitor's detail rows, "
         "KDSpy's panel — and scroll again before you conclude a page \"has "
         "nothing\". Type into Amazon's own search box and read its "
-        "autocomplete suggestions as they appear; click KDSpy's injected "
-        "controls to open it on a search page. Use 'evaluate' when a number, "
-        "panel or hidden section is on the page but no verb reaches it.\n"
+        "autocomplete suggestions as they appear; the Shopperwords expander "
+        "adds a panel of extra suggestions and the backend waits for it to "
+        "load before every autocomplete screenshot. Call 'autocomplete' with "
+        "'query' for one phrase or 'queries' (a list) to queue several: each "
+        "is typed one by one, expanded suggestions load, a screenshot is taken "
+        "for each, and ALL screenshots from the batch are attached in order to "
+        "your next call. Click KDSpy's injected controls to open it on a search "
+        "page. Use 'evaluate' when a number, panel or hidden section is on the "
+        "page but no verb reaches it.\n"
         "- REVIEWS ARE THE DEEPEST BUYER SIGNAL. 'read_reviews' (asin) opens "
         "the book, scrolls to the review section, expands the truncated "
         "bodies, reads the printed rating distribution and screenshots what "
@@ -583,6 +597,7 @@ def build_user_prompt(
     timing: PhaseTiming,
     images_note: str = "",
     screenshot_attached: bool = False,
+    action_screenshots_note: str = "",
     owner_messages: list[str] | None = None,
     pivot_directive: str | None = None,
     phase_gate: dict[str, Any] | None = None,
@@ -707,10 +722,13 @@ def build_user_prompt(
             "categories. Find the phrases yourself, live, the way a publisher "
             "would: type into Amazon's own search box and read the suggestions "
             "as they appear, call \"action\": \"autocomplete\" with a partial "
-            "phrase (and again with each next letter or word that completes to "
-            "something real), open KDSpy on a search page and read the "
+            "phrase in 'query', or queue several phrases in 'queries' (each "
+            "typed one by one; the Shopperwords expander loads, a screenshot is "
+            "taken per phrase and all are attached in order to your next call), "
+            "open KDSpy on a search page and read the "
             "keywords it reports, then search each promising phrase and read "
-            "Amazon's printed total.\n"
+            "Amazon's printed total. Inside a marketplace navigate only by "
+            "clicking, typing and scrolling — never by direct Amazon URLs.\n"
             "SEED WITH TARGETED PHRASES, NEVER GENERIC ONES. Autocomplete only "
             "answers as specifically as it is asked: seed it with a READER and "
             "a SITUATION (\"sudden loss grief for widowers in year one\", "
@@ -1021,6 +1039,11 @@ def build_user_prompt(
     )
 
     # --- vision ---------------------------------------------------------------
+    if action_screenshots_note:
+        parts.append(
+            "\nACTION SCREENSHOTS ATTACHED (in order, exactly as captured after "
+            "each action finished): " + action_screenshots_note
+        )
     if screenshot_attached:
         parts.append(
             "\nSCREENSHOT: The most recent image attached below is the live "

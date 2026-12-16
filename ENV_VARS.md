@@ -263,6 +263,14 @@ volume.
 | `BOOK_SCOUT_FIREFOX_PATH` | no | `$DATA_DIR/extensions/scrivy-book-scout` | Where the Scrivy Book Scout add-on is extracted (BSR on Amazon search results), loaded natively beside KDSpy |
 | `BOOK_SCOUT_AMO_URL` | no | Scrivy Book Scout 0.1.x on addons.mozilla.org | One-tap install source. Must be an `https://addons.mozilla.org/…​.xpi` URL (enforced in code) |
 | `BOOK_SCOUT_EXPECTED_MIN_VERSION` | no | `0.1.0` | Refuse a package below this version (the add-on's DOM contract is what the capture reads) |
+| `SUGGESTION_EXPANDER_BUNDLED_XPI` | no | `vendor/sw-amazon-suggestion-expander.xpi` | Bundled Shopperwords (Amazon/eBay Suggestion Expander) package, hardcoded because it needs no login/account. Installed automatically on boot and loaded by both the incognito research browser and the persistent profile |
+| `SUGGESTION_EXPANDER_FIREFOX_PATH` | no | `$DATA_DIR/extensions/sw-amazon-suggestion-expander` | Where the extracted suggestion-expander add-on lives |
+| `SUGGESTION_EXPANDER_AMO_URL` | no | Shopperwords 0.3.0 XPI on addons.mozilla.org | Pinned AMO download for the expander (the Firefox listing named “AMZ Suggestion Expander” is a paid Bing popup, not an Amazon page injector) |
+| `SUGGESTION_EXPANDER_EXPECTED_MIN_VERSION` | no | `0.3.0` | Refuse a package below this version |
+| `AUTOCOMPLETE_MAX_QUERIES` | no | `24` | Maximum phrases in one queued `autocomplete {queries:[...]}` call |
+| `AUTOCOMPLETE_SUGGESTION_TIMEOUT_SECONDS` | no | `25` | How long each typed phrase waits for Amazon's native suggestions and the Shopperwords shadow-root panel to load and stabilise before the screenshot |
+| `BROWSER_TYPE_DELAY_MIN_MS` | no | `55` | Minimum per-character typing delay in the real Amazon search box (natural pace) |
+| `BROWSER_TYPE_DELAY_MAX_MS` | no | `140` | Maximum per-character typing delay in the real Amazon search box |
 | `BROWSER_LOGIN_WINDOW_SECONDS` | no | `900` | Interactive browser session TTL (Amazon sign-in / KDSpy setup from the phone). Hard-capped at 2700s |
 | `BROWSER_LOGIN_SECRET` | recommended | — | Shared secret required to open a manual login window (defense in depth on top of owner auth) |
 
@@ -315,8 +323,17 @@ time (`camoufox fetch`, run as the runtime user).
 
 - The owner opens a **one-shot login window** (owner session + `X-Login-Secret`
   header required). The persistent Camoufox profile
-  (`$DATA_DIR/browser_profiles/kdspy`) keeps cookies/localStorage so future
-  research runs reuse the authenticated session without re-asking.
+  (`$DATA_DIR/browser_profiles/kdspy`) keeps cookies/localStorage for sign-in
+  and review mining (`read_reviews`).
+- All other research runs in a separate **incognito** Camoufox manager
+  (`app.state.research_browser`): every launch uses a fresh disposable profile
+  directory (`incognito-<random>`) that is deleted on teardown, so research
+  leaves no cookies, history or signed-in state behind. Only the `read_reviews`
+  action uses the persistent profile.
+- Inside an Amazon marketplace the runner moves only by clicking, typing,
+  scrolling and using Amazon's real search box. Same-marketplace direct URLs
+  are refused; direct URLs remain allowed only to enter a market home once,
+  switch to a different marketplace domain, or open a non-Amazon external page.
 - Raw Amazon cookies may alternatively be imported once via
   `POST /api/browser/auth/amazon/cookies` (Amazon domains only).
 - Credentials/cookies are NEVER stored in the DB, logs, reports, or exports —

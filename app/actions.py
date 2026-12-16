@@ -24,12 +24,13 @@ Every executed action is journaled to the event log with redacted detail.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote_plus, urlparse
 
-from app import model_browser
+from app import amazon_ui, model_browser
 from app.ads_manager import AdsStore, parse_asin, parse_confidence
 from app.amazon_auth import ACCOUNT_AMAZON, AmazonAuthManager
 from app.browser_manager import (
@@ -209,9 +210,14 @@ class ActionExecutor:
         amazon_auth: AmazonAuthManager,
         events: EventLog,
         ads: AdsStore | None = None,
+        persistent_browser: BrowserManager | None = None,
     ) -> None:
         self.config = config
+        # The research browser is the disposable incognito context. Review
+        # mining alone may use the normal persistent profile (persistent_browser),
+        # so an Amazon sign-in is available only when the model asks for reviews.
         self.browser = browser
+        self.persistent_browser = persistent_browser or browser
         self.collector = collector
         self.amazon_auth = amazon_auth
         self.events = events
@@ -225,6 +231,8 @@ class ActionExecutor:
         # scroll). Kept across actions so a click lands on the page the model
         # just navigated, not on a fresh blank one.
         self._working: dict[str, Any] = {}
+        # Persistent-profile page used ONLY while mining reviews.
+        self._working_persistent: dict[str, Any] = {}
         # How many times the MODEL gets to clear a verification challenge
         # before the run pauses for the owner. A simple "I'm not a robot"
         # checkbox clears on the first try; a hard visual challenge is
@@ -383,7 +391,10 @@ class ActionExecutor:
                 result = await handler(session_id, args)
         except AuthPauseRequired:
             raise
-        except (BrowserManagerError, EvidenceCaptureError, ActionError) as exc:
+        except (
+            BrowserManagerError, EvidenceCaptureError, ActionError,
+            amazon_ui.AmazonUIError,
+        ) as exc:
             result = ActionResult(
                 action=action, ok=False, marketplace="", url="",
                 evidence_ids=[], summary="action failed", error=str(exc),
@@ -416,6 +427,31 @@ class ActionExecutor:
             _SEARCH_PATH.format(query=quote_plus(query))
             + _DEPARTMENT_PARAM[department]
         )
+        page = await self._working_page(session_id)
+        if amazon_ui.page_supports_ui(page):
+            # Human navigation: type into Amazon's own search box and submit.
+            await amazon_ui.ensure_market_page(page, self.browser, mkt)
+            await amazon_ui.type_search_query(
+                page, query, config=self.config, submit=True, department=department
+            )
+            await self._check_auth_wall(page, session_id)
+            captured = await self.collector.capture_search_results(
+                page, session_id=session_id, marketplace=mkt, query=query,
+                max_items=int(args.get("max_items", 20)),
+                screenshot=bool(args.get("screenshot", True)),
+            )
+            data = captured[0].record.data if captured else {}
+            evidence_ids = [c.record.id for c in captured]
+            suffix = f" ({department} department)" if department != "all" else ""
+            return ActionResult(
+                action="search_marketplace", ok=True, marketplace=mkt.code,
+                url=scrub_url(page.url), evidence_ids=evidence_ids,
+                summary=(
+                    f"searched {query!r} on {mkt.code}{suffix} by typing in "
+                    f"Amazon's search box: {competition_text(data)}"
+                ),
+            )
+        # Legacy/duck-typed test doubles only (a real page always has a DOM).
         page = await self.browser.open_marketplace(mkt, path)
         try:
             await self._check_auth_wall(page, session_id)
@@ -449,6 +485,28 @@ class ActionExecutor:
             raise ActionError("open_category requires 'path' (category URL path)")
         if not path.startswith("/"):
             path = "/" + path
+        page = await self._working_page(session_id)
+        if amazon_ui.page_supports_ui(page):
+            await amazon_ui.ensure_market_page(page, self.browser, mkt)
+            segs = [s for s in path.split("/") if s and not s.startswith("ref=")]
+            hints = [s.replace("-", " ").title() for s in segs[-2:]]
+            ok = await amazon_ui.open_link_via_ui(page, path=path, hints=hints)
+            if not ok:
+                raise ActionError(
+                    f"no link for {path!r} is on the current page or the "
+                    f"{mkt.code} home page. Click the category link you see, or "
+                    "type a search in Amazon's search box — direct category URLs "
+                    "are not allowed."
+                )
+            await self._check_auth_wall(page, session_id)
+            captured = await self.collector.capture_page_state(
+                page, session_id=session_id, note=f"category {path} on {mkt.code}"
+            )
+            return ActionResult(
+                action="open_category", ok=True, marketplace=mkt.code,
+                url=scrub_url(page.url), evidence_ids=[captured.record.id],
+                summary=f"clicked into category {path} on {mkt.code}",
+            )
         page = await self.browser.open_marketplace(mkt, path)
         try:
             await self._check_auth_wall(page, session_id)
@@ -465,6 +523,27 @@ class ActionExecutor:
 
     async def _do_bestsellers(self, session_id: str, args: dict[str, Any]) -> ActionResult:
         mkt = self._marketplace_for(args)
+        page = await self._working_page(session_id)
+        if amazon_ui.page_supports_ui(page):
+            await amazon_ui.ensure_market_page(page, self.browser, mkt)
+            ok = await amazon_ui.open_link_via_ui(
+                page, path="/gp/bestsellers/books",
+                hints=["Best Sellers", "Books"],
+            )
+            if not ok:
+                raise ActionError(
+                    "no Best Sellers link is visible on this page — click it "
+                    "yourself or type a search; direct chart URLs are not allowed."
+                )
+            await self._check_auth_wall(page, session_id)
+            captured = await self.collector.capture_page_state(
+                page, session_id=session_id, note=f"bestsellers {mkt.code}"
+            )
+            return ActionResult(
+                action="bestsellers", ok=True, marketplace=mkt.code,
+                url=scrub_url(page.url), evidence_ids=[captured.record.id],
+                summary=f"clicked into bestsellers on {mkt.code}",
+            )
         page = await self.browser.open_marketplace(mkt, "/gp/bestsellers/books")
         try:
             await self._check_auth_wall(page, session_id)
@@ -490,6 +569,27 @@ class ActionExecutor:
         path = str(args.get("path") or "").strip() or "/gp/new-releases/books"
         if not path.startswith("/"):
             path = "/" + path
+        page = await self._working_page(session_id)
+        if amazon_ui.page_supports_ui(page):
+            await amazon_ui.ensure_market_page(page, self.browser, mkt)
+            segs = [s for s in path.split("/") if s]
+            hints = ["New Releases"] + [s.replace("-", " ").title() for s in segs[-2:]]
+            ok = await amazon_ui.open_link_via_ui(page, path=path, hints=hints)
+            if not ok:
+                raise ActionError(
+                    "no New Releases link is visible on this page — open the "
+                    "menu and click it yourself, or type a search; direct chart "
+                    "URLs are not allowed."
+                )
+            await self._check_auth_wall(page, session_id)
+            captured = await self.collector.capture_page_state(
+                page, session_id=session_id, note=f"new releases {path} on {mkt.code}"
+            )
+            return ActionResult(
+                action="new_releases", ok=True, marketplace=mkt.code,
+                url=scrub_url(page.url), evidence_ids=[captured.record.id],
+                summary=f"clicked into new releases {path} on {mkt.code}",
+            )
         page = await self.browser.open_marketplace(mkt, path)
         try:
             await self._check_auth_wall(page, session_id)
@@ -505,75 +605,173 @@ class ActionExecutor:
             await self.browser.close_page(page)
 
     async def _do_autocomplete(self, session_id: str, args: dict[str, Any]) -> ActionResult:
-        """Amazon search suggestions for a TARGETED phrase.
+        """Type targeted phrase(s) into Amazon's real search box and read the
+        live suggestions — never the hidden completion API and never a URL.
 
-        Autocomplete is only as specific as its seed: "grief" completes to
-        "grief books", "grief journal", "grief gifts" — the whole store. So a
-        generic seed is refused with the reason and an example of what to try
-        instead.
+        `query` does one phrase; `queries` queues several, carried out one by
+        one. For every phrase the search box is clicked, cleared, typed per
+        character at a natural pace, then the action waits for Amazon's
+        suggestions AND the Shopperwords expander's shadow-root panel to finish
+        loading before taking a screenshot. Every screenshot in the batch is
+        attached, in order, to the next model call; each phrase also becomes a
+        cited autocomplete evidence record with its own screenshot artifact.
 
-        Every completion the targeted seed returns is handed over, unfiltered:
-        which suggestions are worth pursuing is a research judgement and it
-        belongs to the model, not to a word list. The store-root completions
-        are MARKED (`store_root_suggestions`) so the model can weigh them, and
-        nothing is thrown away.
+        Every suggestion is handed over unfiltered; store-root completions are
+        MARKED (`store_root_suggestions`) so the model can weigh them.
         """
-        query = " ".join(str(args.get("query") or "").split())
-        if not query:
-            raise ActionError("autocomplete requires 'query'")
-        generic = generic_seed_reason(query)
-        if generic:
+        raw_queries = args.get("queries")
+        if raw_queries is None:
+            raw_queries = [args.get("query")]
+        elif isinstance(raw_queries, str):
+            raw_queries = [raw_queries]
+        if not isinstance(raw_queries, (list, tuple)):
+            raise ActionError("autocomplete requires 'query' or 'queries'")
+        queries: list[str] = []
+        for item in raw_queries:
+            q = " ".join(str(item or "").split())
+            if q and q not in queries:
+                queries.append(q)
+        if not queries:
+            raise ActionError("autocomplete requires a non-empty 'query'")
+        limit = int(getattr(self.config, "autocomplete_max_queries", 24) or 24)
+        if len(queries) > limit:
             raise ActionError(
-                f"autocomplete needs a targeted phrase, not a generic one — "
-                f"{generic}. Seed with a reader and a situation, e.g. "
-                "'sudden loss grief for widowers in year one' or "
-                "'perimenopause sleep for shift nurses', then extend what "
-                "Amazon completes. Generic seeds only return store roots."
+                f"autocomplete queue has {len(queries)} phrases; "
+                f"AUTOCOMPLETE_MAX_QUERIES={limit} allows at most {limit} per call"
             )
-        mkt = self._marketplace_for(args)
-        page = await self.browser.open_marketplace(mkt, "/")
-        try:
-            suggestion: list[str] = []
-            try:
-                # Same-domain completion call. The endpoint list (and the
-                # marketplace id it needs) lives in app.frontier: Amazon
-                # retired the legacy path, so hard-coding it here made this
-                # action return zero suggestions on every run.
-                suggestion = await page.evaluate(
-                    SUGGEST_JS,
-                    [ALIAS, mid_for(getattr(mkt, "domain", "")), query],
+        for query in queries:
+            generic = generic_seed_reason(query)
+            if generic:
+                raise ActionError(
+                    f"autocomplete needs a targeted phrase, not a generic one — "
+                    f"{query!r}: {generic}. Seed with a reader and a situation, "
+                    "e.g. 'sudden loss grief for widowers in year one' or "
+                    "'perimenopause sleep for shift nurses', then extend what "
+                    "Amazon completes. Generic seeds only return store roots."
                 )
-            except Exception:
-                suggestion = []
-            suggestions = [
-                str(t).strip() for t in (suggestion or []) if str(t).strip()
-            ]
-            roots = [t for t in suggestions if generic_completion(t)]
-            record = self.collector.evidence_store.create(
-                session_id=session_id,
-                marketplace=mkt.code,
-                kind="autocomplete",
-                url=scrub_url(page.url),
-                title=f"autocomplete: {query}",
-                data={
+        mkt = self._marketplace_for(args)
+        page = await self._working_page(session_id)
+        if amazon_ui.page_supports_ui(page):
+            await amazon_ui.ensure_market_page(page, self.browser, mkt)
+            timeout_s = float(
+                getattr(self.config, "autocomplete_suggestion_timeout_seconds", 25) or 25
+            )
+            evidence_ids: list[str] = []
+            summaries: list[str] = []
+            for index, query in enumerate(queries, start=1):
+                await amazon_ui.type_search_query(
+                    page, query, config=self.config, submit=False
+                )
+                snap = await amazon_ui.wait_for_suggestions(
+                    page, timeout_seconds=timeout_s, require_expander=True
+                )
+                native = [
+                    str(x).strip() for x in (snap.get("native") or [])
+                    if str(x).strip()
+                ]
+                expanded = [
+                    str(x).strip() for x in (snap.get("expander_lines") or [])
+                    if str(x).strip()
+                ]
+                suggestions: list[str] = []
+                for s in [*native, *expanded]:
+                    if s not in suggestions:
+                        suggestions.append(s)
+                roots = [t for t in suggestions if generic_completion(t)]
+                data = {
                     "query": query,
                     "suggestions": suggestions,
+                    "native_suggestions": native,
+                    "expander_suggestions": expanded,
+                    "expander_loaded": bool(snap.get("expander_loaded")),
+                    "expander_text": str(snap.get("expander_text") or "")[:8000],
                     "store_root_suggestions": roots,
+                    "source": "amazon_search_box",
+                    "queued_index": index,
+                    "queued_total": len(queries),
                     "note": (
-                        "all completions are here, exactly as Amazon returned "
-                        "them; 'store_root_suggestions' are the ones that name "
-                        "only a format, a broad market or a bare audience — "
-                        "you decide whether any is worth pursuing"
+                        "all completions are here, exactly as Amazon and the "
+                        "Shopperwords suggestion expander showed them after the "
+                        "phrase was typed into the real search box; "
+                        "'store_root_suggestions' name only a format, a broad "
+                        "market or a bare audience — you decide whether any is "
+                        "worth pursuing"
                     ),
-                },
-            )
-            summary = f"{len(suggestions)} suggestions for {query!r}"
-            if roots:
-                summary += f" ({len(roots)} of them are store roots)"
+                }
+                captured = await self.collector._persist(
+                    page,
+                    session_id=session_id,
+                    marketplace=mkt,
+                    kind="autocomplete",
+                    data=data,
+                    screenshot=True,
+                )
+                evidence_ids.append(captured.record.id)
+                png = self.collector.last_screenshot
+                self.collector.add_action_screenshot(
+                    png, f"autocomplete {index}/{len(queries)}: {query}"
+                )
+                summaries.append(
+                    f"{query!r}: {len(suggestions)} suggestion(s)"
+                    + (f" ({len(roots)} store roots)" if roots else "")
+                    + (" [expander loaded]" if snap.get("expander_loaded") else "")
+                )
+                if index < len(queries):
+                    await asyncio.sleep(0.35 if model_browser.natural_pace() else 0.0)
             return ActionResult(
                 action="autocomplete", ok=True, marketplace=mkt.code,
-                url=scrub_url(page.url), evidence_ids=[record.id],
-                summary=summary,
+                url=scrub_url(page.url), evidence_ids=evidence_ids,
+                summary=(
+                    f"typed {len(queries)} phrase(s) into Amazon's search box; "
+                    f"{len(queries)} screenshot(s) attached in order — "
+                    + "; ".join(summaries)
+                ),
+            )
+        # Legacy/duck-typed test doubles only (no DOM).
+        page = await self.browser.open_marketplace(mkt, "/")
+        try:
+            evidence_ids = []
+            summaries = []
+            for query in queries:
+                suggestion: list[str] = []
+                try:
+                    suggestion = await page.evaluate(
+                        SUGGEST_JS,
+                        [ALIAS, mid_for(getattr(mkt, "domain", "")), query],
+                    )
+                except Exception:
+                    suggestion = []
+                suggestions = [
+                    str(t).strip() for t in (suggestion or []) if str(t).strip()
+                ]
+                roots = [t for t in suggestions if generic_completion(t)]
+                record = self.collector.evidence_store.create(
+                    session_id=session_id,
+                    marketplace=mkt.code,
+                    kind="autocomplete",
+                    url=scrub_url(page.url),
+                    title=f"autocomplete: {query}",
+                    data={
+                        "query": query,
+                        "suggestions": suggestions,
+                        "store_root_suggestions": roots,
+                        "note": (
+                            "all completions are here, exactly as Amazon returned "
+                            "them; 'store_root_suggestions' are the ones that name "
+                            "only a format, a broad market or a bare audience — "
+                            "you decide whether any is worth pursuing"
+                        ),
+                    },
+                )
+                evidence_ids.append(record.id)
+                piece = f"{len(suggestions)} suggestions for {query!r}"
+                if roots:
+                    piece += f" ({len(roots)} of them are store roots)"
+                summaries.append(piece)
+            return ActionResult(
+                action="autocomplete", ok=True, marketplace=mkt.code,
+                url=scrub_url(page.url), evidence_ids=evidence_ids,
+                summary="; ".join(summaries),
             )
         finally:
             await self.browser.close_page(page)
@@ -601,7 +799,17 @@ class ActionExecutor:
                 "ads_profile_book requires a valid 10-character ASIN"
             )
         mkt = self._marketplace_for(args)
-        page = await self.browser.open_marketplace(mkt, f"/dp/{asin}")
+        page = await self._working_page(session_id)
+        ui = amazon_ui.page_supports_ui(page)
+        if ui:
+            await amazon_ui.ensure_market_page(page, self.browser, mkt)
+            if not await amazon_ui.open_asin_via_ui(page, asin, config=self.config):
+                raise ActionError(
+                    f"could not reach product {asin} by clicking or by typing the "
+                    "ASIN into Amazon's search box; direct product URLs are not allowed"
+                )
+        else:
+            page = await self.browser.open_marketplace(mkt, f"/dp/{asin}")
         try:
             await self._check_auth_wall(page, session_id)
             captured = await self.collector.capture_product_page(
@@ -655,7 +863,8 @@ class ActionExecutor:
                 ),
             )
         finally:
-            await self.browser.close_page(page)
+            if not ui:
+                await self.browser.close_page(page)
 
     async def _do_ads_verify_keyword(
         self, session_id: str, args: dict[str, Any]
@@ -686,9 +895,17 @@ class ActionExecutor:
                 "or record the measurements you already captured; the owner can "
                 "raise the setting."
             )
-        page = await self.browser.open_marketplace(
-            mkt, _SEARCH_PATH.format(query=quote_plus(keyword)) + _DEPARTMENT_PARAM["all"]
-        )
+        page = await self._working_page(session_id)
+        ui = amazon_ui.page_supports_ui(page)
+        if ui:
+            await amazon_ui.ensure_market_page(page, self.browser, mkt)
+            await amazon_ui.type_search_query(
+                page, keyword, config=self.config, submit=True
+            )
+        else:
+            page = await self.browser.open_marketplace(
+                mkt, _SEARCH_PATH.format(query=quote_plus(keyword)) + _DEPARTMENT_PARAM["all"]
+            )
         try:
             await self._check_auth_wall(page, session_id)
             captured = await self.collector.capture_search_results(
@@ -749,7 +966,8 @@ class ActionExecutor:
                 ),
             )
         finally:
-            await self.browser.close_page(page)
+            if not ui:
+                await self.browser.close_page(page)
 
     async def _do_ads_keywords(
         self, session_id: str, args: dict[str, Any]
@@ -822,15 +1040,29 @@ class ActionExecutor:
         )
 
     async def _do_open_product(self, session_id: str, args: dict[str, Any]) -> ActionResult:
-        asin = str(args.get("asin") or args.get("url") or "").strip()
-        if not asin:
+        raw = str(args.get("asin") or args.get("url") or "").strip()
+        if not raw:
             raise ActionError("open_product requires 'asin' (or full url)")
+        asin = parse_asin(raw) or raw
+        if raw.startswith("http") and not parse_asin(raw):
+            raise ActionError("open_product needs a valid 10-character ASIN")
         mkt = self._marketplace_for(args)
-        if asin.startswith("http"):
-            url_path = urlparse(asin).path + ("?" + urlparse(asin).query if urlparse(asin).query else "")
+        if raw.startswith("http"):
+            parsed = urlparse(raw)
+            url_path = parsed.path + ("?" + parsed.query if parsed.query else "")
         else:
             url_path = f"/dp/{asin}"
-        page = await self.browser.open_marketplace(mkt, url_path)
+        page = await self._working_page(session_id)
+        ui = amazon_ui.page_supports_ui(page)
+        if ui:
+            await amazon_ui.ensure_market_page(page, self.browser, mkt)
+            if not await amazon_ui.open_asin_via_ui(page, asin, config=self.config):
+                raise ActionError(
+                    f"could not reach product {asin} by clicking a result or typing "
+                    "the ASIN into Amazon's search box; direct product URLs are not allowed"
+                )
+        else:
+            page = await self.browser.open_marketplace(mkt, url_path)
         try:
             await self._check_auth_wall(page, session_id)
             captured = await self.collector.capture_product_page(
@@ -843,7 +1075,8 @@ class ActionExecutor:
                 summary=f"product {captured.record.data.get('asin') or asin}: title={bool(captured.record.data.get('title'))}",
             )
         finally:
-            await self.browser.close_page(page)
+            if not ui:
+                await self.browser.close_page(page)
 
     async def _do_read_reviews(self, session_id: str, args: dict[str, Any]) -> ActionResult:
         """Read a book's reviews: the product page first, then the all-reviews
@@ -860,8 +1093,21 @@ class ActionExecutor:
             raise ActionError("read_reviews requires 'asin'")
         mkt = self._marketplace_for(args)
         max_reviews = int(args.get("max_reviews") or 40)
-
-        page = await self.browser.open_marketplace(mkt, f"/dp/{asin}")
+        # Review mining alone may use the normal persistent profile (it can
+        # hold an Amazon sign-in). Everything else in this run is incognito.
+        browser = self.persistent_browser
+        page = await self._working_page(session_id, persistent=True)
+        ui = amazon_ui.page_supports_ui(page)
+        page2: Any = None
+        if ui:
+            await amazon_ui.ensure_market_page(page, browser, mkt)
+            if not await amazon_ui.open_asin_via_ui(page, asin, config=self.config):
+                raise ActionError(
+                    f"could not reach product {asin} by clicking or by typing the "
+                    "ASIN into Amazon's search box; direct product URLs are not allowed"
+                )
+        else:
+            page = await browser.open_marketplace(mkt, f"/dp/{asin}")
         try:
             await self._check_auth_wall(page, session_id)
             captured = await self.collector.capture_reviews(
@@ -869,12 +1115,16 @@ class ActionExecutor:
                 max_reviews=max_reviews,
             )
             if not int((captured.record.data or {}).get("reviews_captured") or 0):
-                # Fall through to the dedicated review pages.
+                # Fall through to the all-reviews page BY CLICKING its link.
                 try:
-                    page2 = await self.browser.open_marketplace(
-                        mkt,
-                        f"/product-reviews/{asin}/?ie=UTF8&reviewerType=all_reviews",
-                    )
+                    if ui:
+                        opened = await amazon_ui.click_see_all_reviews(page, asin)
+                        page2 = page if opened else None
+                    else:
+                        page2 = await browser.open_marketplace(
+                            mkt,
+                            f"/product-reviews/{asin}/?ie=UTF8&reviewerType=all_reviews",
+                        )
                 except Exception as exc:
                     page2 = None
                     self.events.append(
@@ -890,10 +1140,12 @@ class ActionExecutor:
                             page2, session_id=session_id, marketplace=mkt,
                             asin=asin, max_reviews=max_reviews,
                         )
-                        await self.browser.close_page(page)
+                        if not ui:
+                            await browser.close_page(page)
                         page = page2
                     except AuthPauseRequired:
-                        await self.browser.close_page(page2)
+                        if not ui:
+                            await browser.close_page(page2)
                         raise
                     except Exception as exc:
                         # Keep the product-page record: it says why reviews
@@ -904,7 +1156,8 @@ class ActionExecutor:
                             detail={"asin": asin,
                                     "error": f"{type(exc).__name__}: {exc}"[:300]},
                         )
-                        await self.browser.close_page(page2)
+                        if not ui:
+                            await browser.close_page(page2)
             data = captured.record.data or {}
             count = int(data.get("reviews_captured") or 0)
             bits = [f"captured {count} review(s) for {asin}" if count else f"no reviews captured for {asin}"]
@@ -924,14 +1177,29 @@ class ActionExecutor:
                 summary="; ".join(bits),
             )
         finally:
-            await self.browser.close_page(page)
+            # The persistent page is closed after review mining; research
+            # stays in the incognito browser.
+            if ui:
+                await self._drop_working(session_id, persistent=True)
+            else:
+                await browser.close_page(page)
 
     async def _do_related_products(self, session_id: str, args: dict[str, Any]) -> ActionResult:
         asin = str(args.get("asin") or "").strip()
         if not asin:
             raise ActionError("related_products requires 'asin'")
         mkt = self._marketplace_for(args)
-        page = await self.browser.open_marketplace(mkt, f"/dp/{asin}")
+        page = await self._working_page(session_id)
+        ui = amazon_ui.page_supports_ui(page)
+        if ui:
+            await amazon_ui.ensure_market_page(page, self.browser, mkt)
+            if not await amazon_ui.open_asin_via_ui(page, asin, config=self.config):
+                raise ActionError(
+                    f"could not reach product {asin} by clicking or by typing the "
+                    "ASIN into Amazon's search box; direct product URLs are not allowed"
+                )
+        else:
+            page = await self.browser.open_marketplace(mkt, f"/dp/{asin}")
         try:
             await self._check_auth_wall(page, session_id)
             items = await _extract_carousel(page)
@@ -949,7 +1217,8 @@ class ActionExecutor:
                 summary=f"{len(items)} related items for {asin}",
             )
         finally:
-            await self.browser.close_page(page)
+            if not ui:
+                await self.browser.close_page(page)
 
     async def _do_kdspy_data(self, session_id: str, args: dict[str, Any]) -> ActionResult:
         """Read KDSpy panel data on an Amazon page.
@@ -964,8 +1233,24 @@ class ActionExecutor:
         asin = str(args.get("asin") or "").strip()
         url = str(args.get("url") or "").strip()
         if url.startswith("http"):
-            page = await self.browser.new_page()
-            page = await self.browser.navigate(page, url)
+            raise ActionError(
+                "kdspy_data no longer opens URLs directly. Give 'query' or 'asin' "
+                "and the action will type it into Amazon's search box; or type/click "
+                "it yourself in the browser."
+            )
+        page = await self._working_page(session_id)
+        ui = amazon_ui.page_supports_ui(page)
+        if ui:
+            await amazon_ui.ensure_market_page(page, self.browser, mkt)
+            if asin:
+                if not await amazon_ui.open_asin_via_ui(page, asin, config=self.config):
+                    raise ActionError(
+                        f"could not reach product {asin} by clicking or typing the ASIN"
+                    )
+            elif query:
+                await amazon_ui.type_search_query(
+                    page, query, config=self.config, submit=True, department="books"
+                )
         else:
             if asin:
                 path = f"/dp/{asin}"
@@ -989,7 +1274,8 @@ class ActionExecutor:
                 summary="KDSpy panel not available", error=str(exc),
             )
         finally:
-            await self.browser.close_page(page)
+            if not ui:
+                await self.browser.close_page(page)
 
     async def _do_book_scout_scan(self, session_id: str, args: dict[str, Any]) -> ActionResult:
         """Read BSR for a whole search results page via Scrivy Book Scout.
@@ -1011,26 +1297,114 @@ class ActionExecutor:
         page = None
         opened = False
         if url.startswith("http"):
-            page = await self.browser.new_page()
-            page = await self.browser.navigate(page, url)
-            opened = True
+            raise ActionError(
+                "book_scout_scan no longer opens URLs directly. Give 'query' and "
+                "the action will type it into Amazon's search box, or run it on "
+                "the page you already have open."
+            )
+        page = await self._working_page(session_id)
+        ui = amazon_ui.page_supports_ui(page)
+        if ui:
+            await amazon_ui.ensure_market_page(page, self.browser, mkt)
+            if query:
+                # The Books catalogue is where the add-on's BSR badges belong.
+                await amazon_ui.type_search_query(
+                    page, query, config=self.config, submit=True, department="books"
+                )
         elif query:
-            # The Books catalogue is where the add-on's BSR badges belong; a
-            # Kindle/all search mixes storefronts whose ranks are not the
-            # print ranks the research is about.
             page = await self.browser.open_marketplace(
                 mkt, _SEARCH_PATH.format(query=quote_plus(query)) + _DEPARTMENT_PARAM["books"]
             )
             opened = True
-        else:
-            page = await self._working_page(session_id)
         try:
-            if opened:
+            if opened or ui:
                 await self._check_auth_wall(page, session_id)
             # Add-on first (instant badges + its own sales/revenue estimates),
             # then the add-on-free path: fetch each result's product page in
             # this same browser session and read Amazon's printed rank. The
             # capability does not depend on the add-on being installed.
+            if ui and not await book_scout_present(page):
+                # No add-on: visit each visible result BY CLICKING it, read
+                # the printed rank on the real product page, then click Back.
+                # No hidden fetches and no direct product URLs.
+                max_items = int(args.get("max_items") or 16)
+                asins = await amazon_ui.result_asins(page, limit=max_items)
+                if not asins:
+                    raise EvidenceCaptureError(
+                        "No search results found to scan — open an Amazon book "
+                        "search first, then capture."
+                    )
+                rows: list[dict[str, Any]] = []
+                with_bsr = 0
+                failed = 0
+                for asin in asins:
+                    if not await amazon_ui.click_search_result(page, asin):
+                        failed += 1
+                        continue
+                    try:
+                        await self._check_auth_wall(page, session_id)
+                        pdata = await self.collector.extract_product_data(page)
+                        rank = pdata.get("best_seller_rank")
+                        if isinstance(rank, int) and rank > 0:
+                            with_bsr += 1
+                        rows.append({
+                            "asin": pdata.get("asin") or asin,
+                            "title": pdata.get("title") or "",
+                            "price": pdata.get("price") or "",
+                            "rating": pdata.get("rating"),
+                            "review_count": pdata.get("review_count"),
+                            "rank": rank if isinstance(rank, int) else None,
+                            "category": pdata.get("best_seller_category") or "",
+                            "ranks": pdata.get("sales_ranks") or [],
+                        })
+                    except Exception as exc:
+                        failed += 1
+                        self.events.append(
+                            session_id, level="warn", actor="agent",
+                            action="bsr_scan_item_failed",
+                            detail={"asin": asin,
+                                    "error": f"{type(exc).__name__}: {exc}"[:200]},
+                        )
+                    finally:
+                        # Back to the results via the browser's own history.
+                        await amazon_ui.go_back(page)
+                if not rows or with_bsr == 0:
+                    raise EvidenceCaptureError(
+                        "No printed BSR was readable on the clicked product "
+                        "pages — open a product page and read the rank directly."
+                    )
+                result = {
+                    "rows": rows,
+                    "scanned": len(rows),
+                    "with_bsr": with_bsr,
+                    "failed": failed,
+                    "method": "click_through_product_pages",
+                }
+                captured = await self.collector._persist(
+                    page,
+                    session_id=session_id,
+                    marketplace=mkt,
+                    kind="bsr_scan",
+                    data=result,
+                    screenshot=bool(args.get("screenshot", True)),
+                )
+                result = captured.record.data or result
+                best = min(
+                    (r for r in result.get("rows") or [] if r.get("rank")),
+                    key=lambda r: r.get("rank") or 0,
+                    default=None,
+                )
+                summary = (
+                    f"BSR scan (clicked {len(rows)} product page(s); no add-on "
+                    f"loaded): {result.get('with_bsr', 0)}/{result.get('scanned', 0)} "
+                    f"results carry a BSR"
+                    + (f" · best #{best['rank']:,}: {best.get('category')}" if best else "")
+                )
+                return ActionResult(
+                    action="book_scout_scan", ok=True, marketplace=mkt.code,
+                    url=scrub_url(page.url), evidence_ids=[captured.record.id],
+                    summary=summary,
+                )
             if await book_scout_present(page):
                 captured = await self.collector.capture_book_scout(
                     page,
@@ -1087,7 +1461,7 @@ class ActionExecutor:
                 summary="Scrivy Book Scout data not available", error=str(exc),
             )
         finally:
-            if opened:
+            if opened and not ui:
                 await self.browser.close_page(page)
 
     # ------------------------------------------------------- external sources
@@ -1269,6 +1643,13 @@ class ActionExecutor:
         """
         plan = plan_for(action_name, args)
         max_chars = int(getattr(self.config, "open_research_max_chars", 12000) or 12000)
+        target_url = str(getattr(plan, "url", "") or "")
+        if target_url and marketplace_from_url(target_url) is not None:
+            raise ActionError(
+                "open research cannot open Amazon URLs directly. Use the real "
+                "search box, links and clicks (search_marketplace, autocomplete, "
+                "open_product, open_category) instead."
+            )
         if plan.capability == CAPABILITY_AMAZON_SEARCH:
             forwarded = {"query": plan.query}
             if plan.department:
@@ -1364,19 +1745,38 @@ class ActionExecutor:
                 pass
 
     async def _do_capture_evidence(self, session_id: str, args: dict[str, Any]) -> ActionResult:
-        page = await self.browser.new_page()
         url = str(args.get("url") or "").strip()
-        if url:
+        note = str(args.get("note") or "")
+        if not url:
+            # Capture whatever the model is looking at right now (the working
+            # page), without opening a new page or jumping to a URL.
+            page = await self._working_page(session_id)
+            captured = await self.collector.capture_page_state(
+                page, session_id=session_id, note=note
+            )
+            return ActionResult(
+                action="capture_evidence", ok=True, marketplace="",
+                url=scrub_url(captured.record.url), evidence_ids=[captured.record.id],
+                summary=f"captured page state: {captured.record.title[:80]}",
+            )
+        if marketplace_from_url(url) is not None:
+            raise ActionError(
+                "capture_evidence cannot open Amazon URLs directly. Capture the "
+                "page you reached by clicking/typing, or give only a note."
+            )
+        page = await self.browser.new_page()
+        try:
             await self.browser.navigate(page, url)
-        captured = await self.collector.capture_page_state(
-            page, session_id=session_id, note=str(args.get("note") or "")
-        )
-        await self.browser.close_page(page)
-        return ActionResult(
-            action="capture_evidence", ok=True, marketplace="",
-            url=scrub_url(captured.record.url), evidence_ids=[captured.record.id],
-            summary=f"captured page state: {captured.record.title[:80]}",
-        )
+            captured = await self.collector.capture_page_state(
+                page, session_id=session_id, note=note
+            )
+            return ActionResult(
+                action="capture_evidence", ok=True, marketplace="",
+                url=scrub_url(captured.record.url), evidence_ids=[captured.record.id],
+                summary=f"captured page state: {captured.record.title[:80]}",
+            )
+        finally:
+            await self.browser.close_page(page)
 
     async def _do_record_observation(self, session_id: str, args: dict[str, Any]) -> ActionResult:
         note = str(args.get("note") or args.get("text") or "").strip()
@@ -1409,18 +1809,54 @@ class ActionExecutor:
     # a special-purpose verb — and how it can do anything else a page needs.
     # The page SURVIVES between actions, so a click lands on the page the model
     # just navigated. Pacing is human (app.model_browser).
-    async def _working_page(self, session_id: str) -> Any:
-        page = self._working.get(session_id)
+    def _browser_for(self, persistent: bool = False) -> BrowserManager:
+        if persistent:
+            return self.persistent_browser
+        return self.browser
+
+    async def _working_page(self, session_id: str, *, persistent: bool = False) -> Any:
+        store = self._working_persistent if persistent else self._working
+        browser = self._browser_for(persistent)
+        page = store.get(session_id)
         if page is not None:
             try:
                 if not page.is_closed():
                     return page
             except Exception:
                 pass
-            self._working.pop(session_id, None)
-        page = await self.browser.new_page()
-        self._working[session_id] = page
+            store.pop(session_id, None)
+        page = await browser.new_page()
+        store[session_id] = page
         return page
+
+    async def _drop_working(self, session_id: str, *, persistent: bool = False) -> None:
+        store = self._working_persistent if persistent else self._working
+        page = store.pop(session_id, None)
+        if page is not None:
+            try:
+                await self._browser_for(persistent).close_page(page)
+            except Exception:
+                pass
+
+    async def _open_asin_ui(
+        self, session_id: str, mkt: Marketplace, asin: str, *, persistent: bool = False,
+        screenshot: bool = False,
+    ) -> Any:
+        """Open a product in the research UI by typing its ASIN or clicking it."""
+        page = await self._working_page(session_id, persistent=persistent)
+        browser = self._browser_for(persistent)
+        if amazon_ui.page_supports_ui(page):
+            await amazon_ui.ensure_market_page(page, browser, mkt)
+            ok = await amazon_ui.open_asin_via_ui(page, asin, config=self.config)
+            if not ok:
+                raise ActionError(
+                    f"could not find product {asin} by clicking or by typing the "
+                    "ASIN into Amazon's search box. Direct product URLs are not "
+                    "allowed — click the book in the results or search for it."
+                )
+            return page
+        # Legacy non-DOM test double.
+        return await browser.open_marketplace(mkt, f"/dp/{asin}")
 
     async def _after_model_action(
         self, session_id: str, page: Any, summary: str, action: str
@@ -1456,8 +1892,43 @@ class ActionExecutor:
         return await self._after_model_action(session_id, page, summary, action)
 
     async def _do_navigate(self, session_id: str, args: dict[str, Any]) -> ActionResult:
-        """Go anywhere. No host allow-list: the model decides where evidence is."""
+        """Enter a marketplace, switch marketplaces, or open a non-Amazon page.
+
+        Inside an Amazon marketplace URLs are NOT a navigation shortcut: the
+        model must click links, type in the search box, scroll and use menus.
+        The only Amazon URLs allowed here are the initial entry into a market
+        (its home page) and a move to a DIFFERENT marketplace domain (e.g.
+        amazon.com -> amazon.co.uk). External sites are still reachable.
+        """
         url = str(args.get("url") or "").strip()
+        if not url:
+            raise ActionError("navigate requires a url")
+        page = await self._working_page(session_id)
+        current_url = amazon_ui.page_url(page)
+        target_mkt = marketplace_from_url(url)
+        current_mkt = marketplace_from_url(current_url) if current_url else None
+        if target_mkt is not None:
+            target_host = amazon_ui.amazon_host(url)
+            current_is_target = bool(
+                current_mkt is not None and current_mkt.code == target_mkt.code
+            )
+            target_path = urlparse(url).path or "/"
+            if current_is_target:
+                raise ActionError(
+                    f"Already on {target_mkt.domain}: do not open Amazon URLs "
+                    "directly. Click a link, type in Amazon's search box, or "
+                    "scroll — the only exception is navigating to a different "
+                    "marketplace domain. "
+                    f"({scrub_url(url)} was refused)"
+                )
+            if current_mkt is None and target_path not in ("", "/"):
+                raise ActionError(
+                    f"Enter {target_mkt.domain} through its home page only; then "
+                    "click links and type in the search box instead of opening "
+                    f"this URL. ({scrub_url(url)} was refused)"
+                )
+            if current_is_target and target_host == amazon_ui.amazon_host(current_url):
+                raise ActionError("same-marketplace URL navigation is not allowed")
         return await self._model_verb(
             session_id, "navigate", lambda page: model_browser.navigate(page, url)
         )

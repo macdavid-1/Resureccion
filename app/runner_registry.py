@@ -50,6 +50,8 @@ class RunnerRegistry:
         st = self.state
         from app.model_client import ModelClient
 
+        research_browser = getattr(st, "research_browser", None) or st.browser_manager
+        persistent_browser = getattr(st, "browser_manager", None) or research_browser
         return ResearchRunner(
             self.db,
             self.config,
@@ -63,7 +65,8 @@ class RunnerRegistry:
             observations=st.observations,
             opportunities=st.opportunities,
             artifacts=st.artifacts,
-            browser=st.browser_manager,
+            browser=research_browser,
+            persistent_browser=persistent_browser,
             browser_evidence=st.browser_evidence,
             browser_auth=st.browser_auth,
             model=ModelClient(self.config, st.events, thoughts=getattr(st, "thoughts", None)),

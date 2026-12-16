@@ -429,6 +429,7 @@ class ResearchRunner:
         live_session_id: str | None = None,
         ads: AdsStore | None = None,
         skills: ResearchSkillStore | None = None,
+        persistent_browser: BrowserManager | None = None,
     ) -> None:
         self.db = db
         self.config = config
@@ -455,6 +456,10 @@ class ResearchRunner:
         self.opportunities = opportunities
         self.artifacts = artifacts
         self.browser = browser
+        # The normal persistent profile, used ONLY when the model asks to mine
+        # reviews (read_reviews). When the caller passes no separate browser
+        # (tests), both roles share the same object.
+        self.persistent_browser = persistent_browser or browser
         self.browser_evidence = browser_evidence
         self.browser_auth = browser_auth
         self.model = model
@@ -507,6 +512,7 @@ class ResearchRunner:
             _RunnerAuth(config, browser, browser_auth, LoginWindowStore(db)),
             events,
             ads=self.ads,
+            persistent_browser=self.persistent_browser,
         )
         # An executor supplied by a caller still shares this run's ledger.
         if getattr(self.executor, "ads", None) is None:
@@ -1578,9 +1584,20 @@ class ResearchRunner:
             # never stops, never reorders the methodology.
             self._take_owner_messages(session_id)
             # --- one model iteration -------------------------------------
-            # Vision ground truth: fetch the newest browser screenshot before
-            # building the prompt (the prompt notes whether one is attached).
-            screenshot_png = self._latest_screenshot()
+            # Vision ground truth: a queued action batch (autocomplete with
+            # several typed phrases) sends EVERY screenshot in order; otherwise
+            # fetch the newest browser screenshot before building the prompt.
+            batch_shots = self._take_action_screenshots()
+            if batch_shots:
+                screenshot_png = batch_shots[0]["png"]
+                extra_screenshots = [b["png"] for b in batch_shots[1:]]
+                action_screenshots_note = "; ".join(
+                    f"{i}) {b['label']}" for i, b in enumerate(batch_shots, start=1)
+                )
+            else:
+                screenshot_png = self._latest_screenshot()
+                extra_screenshots = []
+                action_screenshots_note = ""
             ads_run = getattr(session, "mode", "") == ADS_MODE
             system = build_system_prompt(
                 phase,
@@ -1627,7 +1644,10 @@ class ResearchRunner:
                         "as part of the brief"
                     ) if has_images else ""
                 ),
-                screenshot_attached=screenshot_png is not None,
+                screenshot_attached=(
+                    screenshot_png is not None or bool(extra_screenshots)
+                ),
+                action_screenshots_note=action_screenshots_note,
                 # What the model's LAST requested actions actually did (ok,
                 # summary or refusal) — closed-loop feedback, bounded.
                 recent_actions=list(self._recent_action_results.get(session_id) or []),
@@ -1697,6 +1717,7 @@ class ResearchRunner:
                             # whole findings document dozens of times.
                             expect_fields=(),
                             screenshot_png=screenshot_png,
+                            extra_screenshots_png=extra_screenshots,
                             reference_images=ref_images,
                             # The thought's summary until the reply lands:
                             # where the model is and how far into the phase.
@@ -5093,6 +5114,24 @@ class ResearchRunner:
         """Newest browser screenshot bytes for vision input (may be None)."""
         getter = getattr(self.executor.collector, "last_screenshot", None)
         return getter if isinstance(getter, (bytes, type(None))) else None
+
+    def _take_action_screenshots(self) -> list[dict[str, Any]]:
+        """Drain queued action screenshots (e.g. an autocomplete batch)."""
+        taker = getattr(self.executor.collector, "take_action_screenshots", None)
+        if not callable(taker):
+            return []
+        try:
+            items = taker()
+        except Exception:
+            return []
+        out: list[dict[str, Any]] = []
+        for item in items or []:
+            if isinstance(item, dict) and isinstance(item.get("png"), (bytes, bytearray)):
+                out.append({
+                    "label": str(item.get("label") or ""),
+                    "png": bytes(item["png"]),
+                })
+        return out
 
     def _read_evidence_action(
         self, session_id: str, args: dict[str, Any]

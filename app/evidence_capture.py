@@ -70,6 +70,10 @@ class EvidenceCollector:
         # Most recent PNG bytes captured from the browser — used by the runner
         # to attach visual ground truth to model calls (vision models).
         self.last_screenshot: bytes | None = None
+        # Screenshots from one action batch (e.g. queued autocomplete phrases),
+        # each labelled with the query it belongs to. The runner drains them
+        # into the next model call so the model sees every screenshot in order.
+        self.action_screenshots: list[dict[str, Any]] = []
         # Optional live-view hook: (store, session_provider). When wired, every
         # screenshot also refreshes the bounded live-view ring so the owner can
         # watch research from their phone. Purely additive; never raises.
@@ -153,6 +157,10 @@ class EvidenceCollector:
             data=data,
             screenshot=screenshot,
         )]
+
+    async def extract_product_data(self, page: Any) -> dict[str, Any]:
+        """Read product fields from the page that is already open (no URL)."""
+        return await _extract_product(page)
 
     async def capture_product_page(
         self,
@@ -378,6 +386,24 @@ class EvidenceCollector:
             screenshot_artifact_id=screenshot_artifact_id,
         )
         return CapturedEvidence(record=record, screenshot_artifact_id=screenshot_artifact_id)
+
+    def add_action_screenshot(self, png: bytes | None, label: str = "") -> None:
+        """Queue one screenshot for the next model call (bounded in memory)."""
+        if not png:
+            return
+        try:
+            self.action_screenshots.append({"label": str(label or ""), "png": png})
+            # Keep the newest 24; a single action is never expected to exceed
+            # this, and unbounded bytes must never sit in RAM.
+            del self.action_screenshots[:-24]
+        except Exception:
+            pass
+
+    def take_action_screenshots(self) -> list[dict[str, Any]]:
+        """Return and clear the queued action screenshots, oldest first."""
+        items = list(self.action_screenshots)
+        self.action_screenshots.clear()
+        return items
 
     # ------------------------------------------------------------ live view
     def _maybe_feed_live_view(self, page: Any) -> None:

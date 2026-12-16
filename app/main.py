@@ -40,6 +40,7 @@ from app.owner_messages import OwnerMessageStore
 from app.recording import SessionRecorder
 from app.recovery import CheckpointStore, ErrorStateStore, RecoveryManager
 from app.relay import RelayHub
+from app.suggestion_expander import SuggestionExpanderManager
 from app.reports import ReportStore
 from app.research_data import (
     CandidateStore,
@@ -179,11 +180,18 @@ def create_app() -> FastAPI:
         # Scrivy Book Scout: the add-on that puts each search result's BSR on
         # the page, so a search capture carries ranks without one page per book.
         app.state.book_scout = BookScoutManager(config, app.state.extension_states)
+        # Shopperwords suggestion expander: hardcoded (no login) and bundled,
+        # installed on boot so Amazon autocomplete captures include its panel.
+        app.state.suggestion_expander = SuggestionExpanderManager(
+            config, app.state.extension_states
+        )
+        app.state.suggestion_expander.ensure_installed()
         app.state.browser_manager = BrowserManager(
             config,
             app.state.kdspy,
             app.state.browser_evidence,
             book_scout=app.state.book_scout,
+            suggestion_expander=app.state.suggestion_expander,
         )
         # User 1's OWN browser: a second persistent Camoufox profile that
         # shares no cookies, sessions or KDSpy license with the owner's. It
@@ -227,6 +235,20 @@ def create_app() -> FastAPI:
                 print(f"[relay] active — shim at {relay_status.get('shim')}", flush=True)
             except Exception as exc:
                 print(f"[relay] start failed: {exc}", flush=True)
+
+        # --- incognito research browser --------------------------------------
+        # Every research action (except read_reviews review mining) runs here:
+        # a disposable Camoufox profile, fresh per launch and deleted on close.
+        # The persistent manager above stays for sign-in/auth and review mining.
+        app.state.research_browser = BrowserManager(
+            config,
+            app.state.kdspy,
+            app.state.browser_evidence,
+            relay=app.state.relay,
+            book_scout=app.state.book_scout,
+            suggestion_expander=app.state.suggestion_expander,
+            incognito=True,
+        )
 
         # --- research executor (methodology + model + browser actions) ------
         app.state.methodology = Methodology(config)
@@ -276,7 +298,8 @@ def create_app() -> FastAPI:
             live_view=app.state.live_view,
             artifacts=app.state.artifacts,
             trace=app.state.trace,
-            browser_manager=app.state.browser_manager,
+            browser_manager=getattr(app.state, "research_browser", None)
+            or app.state.browser_manager,
         )
 
         app.state.auth = AuthService(db, config)
@@ -328,6 +351,10 @@ def create_app() -> FastAPI:
         try:
             if getattr(app.state, "relay", None):
                 await app.state.relay.stop()
+        except Exception:
+            pass
+        try:
+            await app.state.research_browser.shutdown()
         except Exception:
             pass
         await app.state.browser_manager.shutdown()
