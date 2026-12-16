@@ -576,30 +576,24 @@ class Config:
                 str(Path(__file__).resolve().parent.parent / "vendor" / "scrivy-book-scout.xpi"),
             )
         ).expanduser()
-        # Shopperwords: the Firefox Amazon/eBay suggestion expander. It needs
-        # no login and is hardcoded (bundled XPI + pinned AMO URL), so it is
-        # always present in the research browser. The autocomplete action
-        # waits for its shadow-root panel before every screenshot.
+        # AMZ Suggestion Expander: the official Chrome extension (ID
+        # cpeaihkccbeemkfefcapijechkbfjlhb, version 2.1.55), unpacked and
+        # patched for Firefox in the bundled XPI. It needs no login, so it is
+        # hardcoded and installed on boot. The autocomplete action waits for
+        # its expanded columns before every screenshot.
         self.suggestion_expander_firefox_path = Path(
             os.environ.get(
                 "SUGGESTION_EXPANDER_FIREFOX_PATH",
-                str(self.data_dir / "extensions" / "sw-amazon-suggestion-expander"),
+                str(self.data_dir / "extensions" / "amz-suggestion-expander"),
             )
         ).expanduser()
-        self.suggestion_expander_amo_url = os.environ.get(
-            "SUGGESTION_EXPANDER_AMO_URL",
-            (
-                "https://addons.mozilla.org/firefox/downloads/file/5263551/"
-                "sw_amazon_suggestion_expander-0.3.0.xpi"
-            ),
-        ).strip()
         self.suggestion_expander_expected_min_version = os.environ.get(
-            "SUGGESTION_EXPANDER_EXPECTED_MIN_VERSION", "0.3.0"
+            "SUGGESTION_EXPANDER_EXPECTED_MIN_VERSION", "2.1.55"
         ).strip()
         self.suggestion_expander_bundled_xpi = Path(
             os.environ.get(
                 "SUGGESTION_EXPANDER_BUNDLED_XPI",
-                str(Path(__file__).resolve().parent.parent / "vendor" / "sw-amazon-suggestion-expander.xpi"),
+                str(Path(__file__).resolve().parent.parent / "vendor" / "amz-suggestion-expander.xpi"),
             )
         ).expanduser()
         self.kdspy_amo_url = os.environ.get(

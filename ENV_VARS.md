@@ -263,12 +263,11 @@ volume.
 | `BOOK_SCOUT_FIREFOX_PATH` | no | `$DATA_DIR/extensions/scrivy-book-scout` | Where the Scrivy Book Scout add-on is extracted (BSR on Amazon search results), loaded natively beside KDSpy |
 | `BOOK_SCOUT_AMO_URL` | no | Scrivy Book Scout 0.1.x on addons.mozilla.org | One-tap install source. Must be an `https://addons.mozilla.org/…​.xpi` URL (enforced in code) |
 | `BOOK_SCOUT_EXPECTED_MIN_VERSION` | no | `0.1.0` | Refuse a package below this version (the add-on's DOM contract is what the capture reads) |
-| `SUGGESTION_EXPANDER_BUNDLED_XPI` | no | `vendor/sw-amazon-suggestion-expander.xpi` | Bundled Shopperwords (Amazon/eBay Suggestion Expander) package, hardcoded because it needs no login/account. Installed automatically on boot and loaded by both the incognito research browser and the persistent profile |
-| `SUGGESTION_EXPANDER_FIREFOX_PATH` | no | `$DATA_DIR/extensions/sw-amazon-suggestion-expander` | Where the extracted suggestion-expander add-on lives |
-| `SUGGESTION_EXPANDER_AMO_URL` | no | Shopperwords 0.3.0 XPI on addons.mozilla.org | Pinned AMO download for the expander (the Firefox listing named “AMZ Suggestion Expander” is a paid Bing popup, not an Amazon page injector) |
-| `SUGGESTION_EXPANDER_EXPECTED_MIN_VERSION` | no | `0.3.0` | Refuse a package below this version |
+| `SUGGESTION_EXPANDER_BUNDLED_XPI` | no | `vendor/amz-suggestion-expander.xpi` | Bundled AMZ Suggestion Expander (official Chrome extension ID `cpeaihkccbeemkfefcapijechkbfjlhb`, v2.1.55, unpacked and patched for Firefox). Hardcoded because it needs no login/account. Installed automatically on boot and loaded by both the incognito research browser and the persistent profile |
+| `SUGGESTION_EXPANDER_FIREFOX_PATH` | no | `$DATA_DIR/extensions/amz-suggestion-expander` | Where the extracted AMZ Suggestion Expander add-on lives |
+| `SUGGESTION_EXPANDER_EXPECTED_MIN_VERSION` | no | `2.1.55` | Refuse a package below this version |
 | `AUTOCOMPLETE_MAX_QUERIES` | no | `24` | Maximum phrases in one queued `autocomplete {queries:[...]}` call |
-| `AUTOCOMPLETE_SUGGESTION_TIMEOUT_SECONDS` | no | `25` | How long each typed phrase waits for Amazon's native suggestions and the Shopperwords shadow-root panel to load and stabilise before the screenshot |
+| `AUTOCOMPLETE_SUGGESTION_TIMEOUT_SECONDS` | no | `25` | How long each typed phrase waits for Amazon's native suggestions and the AMZ Suggestion Expander's expanded columns (Keywords Before / After / Between) to load and stabilise before the screenshot |
 | `BROWSER_TYPE_DELAY_MIN_MS` | no | `55` | Minimum per-character typing delay in the real Amazon search box (natural pace) |
 | `BROWSER_TYPE_DELAY_MAX_MS` | no | `140` | Maximum per-character typing delay in the real Amazon search box |
 | `BROWSER_LOGIN_WINDOW_SECONDS` | no | `900` | Interactive browser session TTL (Amazon sign-in / KDSpy setup from the phone). Hard-capped at 2700s |

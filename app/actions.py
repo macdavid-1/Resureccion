@@ -611,8 +611,9 @@ class ActionExecutor:
         `query` does one phrase; `queries` queues several, carried out one by
         one. For every phrase the search box is clicked, cleared, typed per
         character at a natural pace, then the action waits for Amazon's
-        suggestions AND the Shopperwords expander's shadow-root panel to finish
-        loading before taking a screenshot. Every screenshot in the batch is
+        suggestions AND the AMZ Suggestion Expander's expanded columns
+        (Keywords Before / Keywords After / Keywords Between) to finish loading
+        before taking a screenshot. Every screenshot in the batch is
         attached, in order, to the next model call; each phrase also becomes a
         cited autocomplete evidence record with its own screenshot artifact.
 
@@ -670,8 +671,15 @@ class ActionExecutor:
                     if str(x).strip()
                 ]
                 expanded = [
-                    str(x).strip() for x in (snap.get("expander_lines") or [])
-                    if str(x).strip()
+                    str(x).strip() for x in (
+                        snap.get("expander_keywords")
+                        or snap.get("expander_lines")
+                        or []
+                    ) if str(x).strip()
+                ]
+                sections = [
+                    sec for sec in (snap.get("expander_sections") or [])
+                    if isinstance(sec, dict)
                 ]
                 suggestions: list[str] = []
                 for s in [*native, *expanded]:
@@ -683,19 +691,23 @@ class ActionExecutor:
                     "suggestions": suggestions,
                     "native_suggestions": native,
                     "expander_suggestions": expanded,
+                    "expander_sections": sections,
+                    "extension_loaded": bool(snap.get("extension_loaded")),
                     "expander_loaded": bool(snap.get("expander_loaded")),
-                    "expander_text": str(snap.get("expander_text") or "")[:8000],
+                    "expander_text": str(snap.get("expander_text") or "")[:12000],
                     "store_root_suggestions": roots,
                     "source": "amazon_search_box",
                     "queued_index": index,
                     "queued_total": len(queries),
                     "note": (
                         "all completions are here, exactly as Amazon and the "
-                        "Shopperwords suggestion expander showed them after the "
-                        "phrase was typed into the real search box; "
-                        "'store_root_suggestions' name only a format, a broad "
-                        "market or a bare audience — you decide whether any is "
-                        "worth pursuing"
+                        "AMZ Suggestion Expander showed them after the phrase "
+                        "was typed into the real search box; "
+                        "'expander_sections' keeps the extension's own columns "
+                        "(Keywords Before / Keywords After / Keywords Between / "
+                        "Other); 'store_root_suggestions' name only a format, "
+                        "a broad market or a bare audience — you decide whether "
+                        "any is worth pursuing"
                     ),
                 }
                 captured = await self.collector._persist(
@@ -714,7 +726,10 @@ class ActionExecutor:
                 summaries.append(
                     f"{query!r}: {len(suggestions)} suggestion(s)"
                     + (f" ({len(roots)} store roots)" if roots else "")
-                    + (" [expander loaded]" if snap.get("expander_loaded") else "")
+                    + (
+                        " [AMZ Suggestion Expander loaded]"
+                        if snap.get("expander_loaded") else ""
+                    )
                 )
                 if index < len(queries):
                     await asyncio.sleep(0.35 if model_browser.natural_pace() else 0.0)

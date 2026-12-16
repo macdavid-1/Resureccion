@@ -63,7 +63,7 @@ GROUNDING (the same law as the report)
 
 ACTIONS YOU CAN RUN (args are plain JSON; marketplace defaults to the run's plan)
 - search_marketplace {query, marketplace?} — Books-department search; returns the printed total and results.
-- autocomplete {query | queries[], marketplace?} — types targeted phrase(s) into Amazon's real search box; queue several with `queries`, each waits for the Shopperwords suggestion expander, takes a screenshot, and all batch screenshots are attached in order to your next call (a generic seed is refused).
+- autocomplete {query | queries[], marketplace?} — types targeted phrase(s) into Amazon's real search box; queue several with `queries`, each waits for the AMZ Suggestion Expander (Keywords Before / After / Between), takes a screenshot, and all batch screenshots are attached in order to your next call (a generic seed is refused).
 - open_product {asin, marketplace?} — one book's page: price, BSR, rating, review count, publication data.
 - read_reviews {asin, max_reviews?} — real customer reviews, with a screenshot of the review section.
 - related_products {asin, marketplace?} / bestsellers {path?} / new_releases {path?} / open_category {path}

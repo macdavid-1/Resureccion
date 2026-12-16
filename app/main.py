@@ -180,8 +180,9 @@ def create_app() -> FastAPI:
         # Scrivy Book Scout: the add-on that puts each search result's BSR on
         # the page, so a search capture carries ranks without one page per book.
         app.state.book_scout = BookScoutManager(config, app.state.extension_states)
-        # Shopperwords suggestion expander: hardcoded (no login) and bundled,
-        # installed on boot so Amazon autocomplete captures include its panel.
+        # AMZ Suggestion Expander: the official Chrome extension sideloaded
+        # into Firefox, hardcoded (no login) and bundled, installed on boot so
+        # Amazon autocomplete captures include its expanded columns.
         app.state.suggestion_expander = SuggestionExpanderManager(
             config, app.state.extension_states
         )

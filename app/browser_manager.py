@@ -558,7 +558,8 @@ class BrowserManager:
         # Scrivy Book Scout (BSR on search results) — optional so a bare
         # manager (tests, scripts) keeps working; both add-ons load together.
         self.book_scout = book_scout
-        # Shopperwords: the hardcoded, no-login Amazon suggestion expander.
+        # AMZ Suggestion Expander: the hardcoded, no-login Amazon suggestion
+        # expander (official Chrome extension sideloaded into Firefox).
         self.suggestion_expander = suggestion_expander
         self.evidence = evidence
         self.relay = relay

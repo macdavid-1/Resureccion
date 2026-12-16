@@ -1,0 +1,36 @@
+AMZ Suggestion Expander (bundled Firefox build)
+==============================================
+
+Source: official Chrome Web Store extension
+  Name:    AMZ Suggestion Expander
+  ID:      cpeaihkccbeemkfefcapijechkbfjlhb
+  Version: 2.1.55
+  CRX:     https://clients2.google.com/service/update2/crx?response=redirect&prodversion=140.0.0.0&acceptformat=crx2,crx3&x=id%3Dcpeaihkccbeemkfefcapijechkbfjlhb%26uc
+
+The CRX payload was unpacked and only these Firefox compatibility changes were
+made before packing the XPI:
+
+1. manifest.json
+   - Chrome-only update_url and _metadata/ removed.
+   - Converted to Firefox Manifest V2: background scripts list
+     bower_components/js-md5/build/md5.min.js then scripts/background.js as a
+     persistent background page. Firefox has no MV3 background service
+     workers, and MV2 host permissions are granted at install time to a
+     temporary add-on (MV3 host permissions are opt-in).
+   - Host permissions in permissions cover every Amazon marketplace the app
+     supports, the completion API, and the extension's own endpoints (license,
+     ads, analytics).
+   - content_scripts.matches extended to all 18 app marketplaces.
+   - web_accessible_resources and content_security_policy use their MV2 forms.
+   - browser_specific_settings.gecko added (temporary/unsigned Firefox load).
+2. scripts/background.js
+   - importScripts() kept only as a guarded Chrome fallback; Firefox loads
+     md5.min.js through background.scripts.
+   - storage.session falls back to storage.local where unavailable.
+   - onInstalled onboarding/registration tab opening suppressed: the research
+     browser is unattended and incognito, so extra tabs must not open.
+3. scripts/contentscript.js
+   - getMarketplace() maps all 18 app marketplaces to their official Amazon
+     marketplace IDs. The suggestion fetch and column logic are unchanged.
+
+No license check, login or account is bypassed.

@@ -4,8 +4,9 @@ Once the research browser is inside a marketplace, the model must not jump
 to Amazon URLs. This module drives Amazon the way a person does:
 
 - type into the real search box (per-character, natural delay),
-- wait for Amazon's suggestions AND the Shopperwords suggestion expander's
-  shadow-root panel to finish loading,
+- wait for Amazon's suggestions AND the AMZ Suggestion Expander's expanded
+  columns (Keywords Before / Keywords After / Keywords Between) to finish
+  loading,
 - click real result / category / product links that are on the page,
 - submit searches with Enter or the search button,
 - only the initial entry (or a deliberate move to another marketplace domain)
@@ -52,9 +53,11 @@ class AmazonUIError(Exception):
 
 
 # --------------------------------------------------------------------- DOM JS
-# Reads both Amazon's native suggestion flyout and Shopperwords' shadow-root
-# panel. The extension hides the native flyout and renders its own panel, so
-# both surfaces are read and handed over (nothing is hidden from the model).
+# Reads both Amazon's native suggestion flyout and the AMZ Suggestion
+# Expander's own columns: #suggestions holds Amazon's rows and #ase-col1 holds
+# the extension's Keywords Before / Keywords After / Keywords Between / Other
+# sections. Nothing is hidden from the model: both surfaces are handed over,
+# and the extension's section headings are kept as structure.
 _SUGGESTION_SNAPSHOT_JS = r"""() => {
   const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
   const visible = (el) => {
@@ -65,41 +68,83 @@ _SUGGESTION_SNAPSHOT_JS = r"""() => {
                 Number(st.opacity || 1) >= 0.1);
     } catch (e) { return false; }
   };
-  const add = (out, seen, raw, max = 180) => {
+  const add = (out, seen, raw, max = 200) => {
     const t = norm(raw);
     if (t.length < 2 || t.length > max || seen.has(t)) return;
     seen.add(t);
     out.push(t);
   };
+  // Clone and strip the extension's injected stat/star widgets so a keyword
+  // row reads as its keyword, never as a stray "?" or volume badge.
+  const cleanRow = (el) => {
+    try {
+      const clone = el.cloneNode(true);
+      clone.querySelectorAll(
+        '.ase-stats, .ase-search-vol, .ase-save, .ase-trend'
+      ).forEach((x) => x.remove());
+      return norm(clone.innerText || clone.textContent || '');
+    } catch (e) {
+      return norm(el.innerText || el.textContent || '');
+    }
+  };
+  const isAseRow = (el) => {
+    try {
+      return !!(el.closest && el.closest('#ase-col1'));
+    } catch (e) { return false; }
+  };
 
-  // --- Amazon's own suggestion flyout ---
+  // --- Amazon's own suggestions (inside #suggestions once the extension wraps
+  // the flyout, otherwise the native flyout itself) ---
   const native = [];
   const nseen = new Set();
-  const nativeRootSel = [
-    '#nav-flyout-searchAjax', '#sac-autocomplete-list', '#nav-flyout-search',
-    '.sac-autocomplete-results', '[role="listbox"]',
-  ];
-  for (const sel of nativeRootSel) {
-    let roots = [];
-    try { roots = Array.from(document.querySelectorAll(sel)); } catch (e) {}
-    for (const root of roots) {
-      if (!visible(root)) continue;
-      let rows = [];
-      try {
-        rows = Array.from(root.querySelectorAll(
-          'a, li, [role="option"], .s-suggestion, .s-suggestion-container, ' +
-          '[data-keyword], div[role="option"]'
-        ));
-      } catch (e) {}
-      for (const el of rows) {
-        if (!visible(el)) continue;
-        add(native, nseen, el.innerText || el.textContent || '', 200);
+  let nativeRows = [];
+  const nativeRowSel = '.s-suggestion, .s-suggestion-container, [role="option"]';
+  for (const sel of ['#suggestions', '#nav-flyout-searchAjax']) {
+    let root = null;
+    try { root = document.querySelector(sel); } catch (e) {}
+    if (!root || !visible(root)) continue;
+    let rows = [];
+    try { rows = Array.from(root.querySelectorAll(nativeRowSel)); } catch (e) {}
+    for (const el of rows) {
+      if (isAseRow(el) || !visible(el)) continue;
+      if (nativeRows.indexOf(el) < 0) nativeRows.push(el);
+    }
+    if (nativeRows.length) break;
+  }
+  if (!nativeRows.length) {
+    for (const sel of [
+      '#sac-autocomplete-list', '#nav-flyout-search',
+      '.sac-autocomplete-results', '[role="listbox"]',
+    ]) {
+      let roots = [];
+      try { roots = Array.from(document.querySelectorAll(sel)); } catch (e) {}
+      for (const root of roots) {
+        if (!visible(root)) continue;
+        let rows = [];
+        try {
+          rows = Array.from(root.querySelectorAll(
+            'a, li, [role="option"], .s-suggestion, .s-suggestion-container, ' +
+            'div[role="option"]'
+          ));
+        } catch (e) {}
+        for (const el of rows) {
+          if (isAseRow(el) || !visible(el)) continue;
+          if (nativeRows.indexOf(el) < 0) nativeRows.push(el);
+        }
+        if (!rows.length && visible(root)) {
+          add(native, nseen, cleanRow(root), 220);
+        }
       }
-      if (!rows.length) add(native, nseen, root.innerText || root.textContent || '', 200);
     }
   }
+  for (const el of nativeRows) {
+    let text = '';
+    try { text = el.getAttribute('aria-label') || ''; } catch (e) {}
+    if (!text) text = cleanRow(el);
+    add(native, nseen, text, 220);
+  }
   let nativeText = '';
-  for (const sel of nativeRootSel) {
+  for (const sel of ['#suggestions', '#nav-flyout-searchAjax']) {
     let el = null;
     try { el = document.querySelector(sel); } catch (e) {}
     if (el && visible(el)) {
@@ -108,46 +153,77 @@ _SUGGESTION_SNAPSHOT_JS = r"""() => {
     }
   }
 
-  // --- Shopperwords suggestion expander (open shadow root) ---
-  const host = document.querySelector('#shopperwords-root');
-  let expanderLoaded = false;
+  // --- AMZ Suggestion Expander ---
+  // #aseFloatingTooltip / #aseWaitMessage are injected as soon as the content
+  // script runs; #ase-col1 appears only after the expanded results render.
+  let extensionLoaded = false;
+  for (const sel of [
+    '#aseFloatingTooltip', '#aseWaitMessage', '#ase-col1', '#aseBanner',
+  ]) {
+    try { if (document.querySelector(sel)) { extensionLoaded = true; break; } } catch (e) {}
+  }
+  let panel = null;
+  try { panel = document.querySelector('#ase-col1'); } catch (e) {}
+  const panelPresent = !!(panel && visible(panel));
+  const sections = [];
+  const expanderKeywords = [];
+  const ekseen = new Set();
   let expanderText = '';
-  const expanderLines = [];
-  const eseen = new Set();
-  if (host && host.shadowRoot) {
-    const sr = host.shadowRoot;
-    const full = norm((sr.textContent || '')).slice(0, 20000);
-    if (full.length > 0) {
-      expanderLoaded = true;
-      expanderText = full;
+  if (panel) {
+    expanderText = norm(panel.innerText || panel.textContent || '').slice(0, 24000);
+    let children = [];
+    try { children = Array.from(panel.children || []); } catch (e) {}
+    let current = null;
+    for (const child of children) {
+      const classes = String(child.className || '');
+      const isKeyword = child.classList && child.classList.contains('ase-suggestion');
+      const isHeading = child.classList && child.classList.contains('s-suggestion');
+      if (isKeyword) {
+        let kw = '';
+        try { kw = norm(child.getAttribute('data-keyword') || ''); } catch (e) {}
+        if (!kw) kw = cleanRow(child);
+        if (!kw) continue;
+        if (!current) {
+          current = { heading: '', keywords: [] };
+          sections.push(current);
+        }
+        if (current.keywords.indexOf(kw) < 0) current.keywords.push(kw);
+        if (!ekseen.has(kw)) {
+          ekseen.add(kw);
+          expanderKeywords.push(kw);
+        }
+      } else if (isHeading) {
+        const heading = cleanRow(child);
+        if (!heading) continue;
+        if (current && !current.keywords.length && !current.heading) {
+          current.heading = heading;
+        } else {
+          current = { heading: heading, keywords: [] };
+          sections.push(current);
+        }
+      } else if (classes) {
+        // "Col1" is the extension's placeholder before it fills the column.
+        continue;
+      }
     }
-    const rowSel = [
-      'button', 'a', 'li', '[role="option"]', '[role="tab"]',
-      '[role="button"]', '[role="row"]', '[data-testid]',
-      '[class*="cursor-pointer"]', '[class*="suggestion"]',
-    ].join(',');
-    try {
-      for (const el of Array.from(sr.querySelectorAll(rowSel))) {
-        if (!visible(el)) continue;
-        add(expanderLines, eseen, el.innerText || el.textContent || '', 180);
-      }
-    } catch (e) {}
-    // Leaf text nodes: terms are often plain spans inside the panel.
-    try {
-      for (const el of Array.from(sr.querySelectorAll('span, p, div'))) {
-        if (el.children && el.children.length) continue;
-        if (!visible(el)) continue;
-        add(expanderLines, eseen, el.innerText || el.textContent || '', 140);
-      }
-    } catch (e) {}
+  }
+  const expanderLines = [];
+  const lseen = new Set();
+  for (const sec of sections) {
+    if (sec.heading) add(expanderLines, lseen, sec.heading, 120);
+    for (const kw of sec.keywords) add(expanderLines, lseen, kw, 240);
   }
   return {
     url: location.href,
-    native: native.slice(0, 80),
+    native: native.slice(0, 120),
     native_text: nativeText,
-    expander_loaded: expanderLoaded,
+    extension_loaded: extensionLoaded,
+    expander_loaded: extensionLoaded && panelPresent,
+    expander_panel: panelPresent,
     expander_text: expanderText,
-    expander_lines: expanderLines.slice(0, 160),
+    expander_lines: expanderLines.slice(0, 500),
+    expander_keywords: expanderKeywords.slice(0, 500),
+    expander_sections: sections.slice(0, 12),
   };
 }"""
 
@@ -375,12 +451,28 @@ async def wait_for_suggestions(
             raise AmazonUIError(f"could not read Amazon suggestions: {exc}") from exc
         snap = raw if isinstance(raw, dict) else {}
         native = [str(x) for x in (snap.get("native") or []) if str(x).strip()]
-        exp_lines = [str(x) for x in (snap.get("expander_lines") or []) if str(x).strip()]
+        exp_keywords = [
+            str(x) for x in (snap.get("expander_keywords") or []) if str(x).strip()
+        ]
+        exp_sections = snap.get("expander_sections") or []
+        section_sig = tuple(
+            (
+                str(sec.get("heading") or ""),
+                tuple(str(k) for k in (sec.get("keywords") or [])),
+            )
+            for sec in exp_sections
+            if isinstance(sec, dict)
+        )
         exp_text = str(snap.get("expander_text") or "").strip()
+        ext_loaded = bool(snap.get("extension_loaded"))
+        panel_ready = bool(snap.get("expander_panel"))
         loaded = bool(snap.get("expander_loaded"))
-        sig = (tuple(native), tuple(exp_lines), exp_text[:400], loaded)
+        sig = (
+            tuple(native), tuple(exp_keywords), section_sig,
+            exp_text[:400], ext_loaded, loaded, panel_ready,
+        )
         now = loop.time()
-        has_terms = bool(native or exp_lines or exp_text)
+        has_terms = bool(native or exp_keywords or exp_text)
         expander_ready = loaded or not require_expander
         if expander_ready and has_terms:
             if sig == last_sig:
@@ -395,10 +487,16 @@ async def wait_for_suggestions(
             last_sig = sig
             stable_since = None
         if now >= deadline:
-            if require_expander and not loaded:
+            if require_expander and not ext_loaded:
                 raise AmazonUIError(
-                    "the Amazon suggestion expander did not load on the search "
+                    "the AMZ Suggestion Expander did not load on the search "
                     f"box within {timeout_seconds:g}s — no screenshot was taken"
+                )
+            if require_expander and ext_loaded and not loaded:
+                raise AmazonUIError(
+                    "the AMZ Suggestion Expander loaded but did not expand "
+                    f"Amazon's suggestions within {timeout_seconds:g}s — "
+                    "no screenshot was taken"
                 )
             if not has_terms:
                 raise AmazonUIError(
