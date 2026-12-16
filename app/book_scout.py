@@ -25,7 +25,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from app.browser_store import EXT_INSTALLED, EXT_VALIDATED, ExtensionStore
+from app.browser_store import EXT_FAILED, EXT_INSTALLED, EXT_VALIDATED, ExtensionStore
 from app.config import Config
 from app.firefox_addon import ExtensionInstallError, FirefoxAddonManager
 
@@ -97,7 +97,17 @@ class BookScoutManager(FirefoxAddonManager):
         try:
             self.install_bundled()
             return True
-        except Exception:
+        except Exception as exc:
+            try:
+                self.store.upsert(
+                    self.name,
+                    self.profile,
+                    status=EXT_FAILED,
+                    path=str(self.firefox_addon_path),
+                    detail={"error": f"bundled install failed: {exc}"},
+                )
+            except Exception:
+                pass
             return False
 
 
