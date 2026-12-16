@@ -133,6 +133,119 @@ def test_truncated_answers_no_longer_get_an_unbounded_retry_budget() -> None:
     assert model_client.MAX_TOKENS_CEILING == 32_768
 
 
+# ------------------------------------------------------------ input budget
+def test_evidence_prompt_compacts_census_rows_and_older_records() -> None:
+    """The repeated EVIDENCE SO FAR section must not re-send every census
+    item row on every call. Newest records stay full while they fit; older or
+    bulky records keep their id and scalar measurements, and every id stays
+    visible for citation."""
+    from app.prompts import bound_evidence_digest
+
+    newest = {
+        "id": "a" * 32, "kind": "search_results", "marketplace": "us",
+        "title": "search: dinosaur books", "url": "https://example.test/search",
+        "captured_at": "now",
+        "data": {"query": "dinosaur books", "result_count": 420, "results": [
+            {"position": i, "asin": f"B0{i:08d}", "title": "A book title " * 3}
+            for i in range(20)
+        ]},
+    }
+    older = {
+        "id": "b" * 32, "kind": "census", "marketplace": "us",
+        "title": "discovery: Dinosaurs", "url": "https://example.test/census",
+        "captured_at": "before",
+        "data": {"category": "Dinosaurs", "items": [
+            {"asin": f"B0{i:08d}", "title": "A book title " * 5, "review_count": i}
+            for i in range(20)
+        ], "strength": {"score": 0.4, "basis": "measured"}}
+    }
+    out = bound_evidence_digest([newest, older], budget_chars=5_000)
+    by_id = {r["id"]: r for r in out}
+    assert set(by_id) == {"a" * 32, "b" * 32}
+    # The newest record fits, so its rows stay complete for this call.
+    assert len(by_id["a" * 32]["data"]["results"]) == 20
+    # Census item rows are replicated in MARKET CENSUS; never send them twice.
+    census = by_id["b" * 32]
+    assert "items" not in census["data"]
+    assert census["data"]["_omitted"]["items"] == 20
+    assert census["data"]["strength"]["score"] == 0.4
+
+
+def test_older_evidence_keeps_scalars_and_omits_bulky_rows() -> None:
+    from app.prompts import bound_evidence_digest
+
+    rows = []
+    for n in range(12):
+        rows.append({
+            "id": f"{n:032x}", "kind": "review_research", "marketplace": "us",
+            "title": f"reviews {n}", "url": "https://example.test/x", "captured_at": "now",
+            "data": {"asin": f"B0{n:08d}", "total_reviews": 900 + n,
+                     "reviews": ["long review body " * 40 for _ in range(10)]},
+        })
+    out = bound_evidence_digest(rows, budget_chars=30_000)
+    assert len(out) == 12  # no record is dropped from the citation surface
+    assert out[0].get("compact") is not True  # newest fits in full
+    assert any(r.get("compact") for r in out[1:])
+    compact = next(r for r in out if r.get("compact"))
+    assert compact["data"]["total_reviews"] >= 900
+    assert compact["data"]["_omitted"]["reviews"] == 10
+
+
+def test_read_evidence_returns_full_record_only_for_this_session() -> None:
+    from types import SimpleNamespace
+
+    rec = SimpleNamespace(
+        session_id="s1",
+        to_dict=lambda: {"id": "e" * 32, "data": {"items": [1, 2, 3]}},
+    )
+    store = SimpleNamespace(get=lambda eid: rec if eid == "e" * 32 else None)
+    events = SimpleNamespace(append=lambda *a, **k: None)
+    runner = SimpleNamespace(
+        browser_evidence=store, events=events, _recent_action_results={},
+    )
+    ResearchRunner._read_evidence_action(runner, "s1", {"evidence_id": "e" * 32})
+    entry = runner._recent_action_results["s1"][-1]
+    assert entry["ok"] is True and '"items":[1,2,3]' in entry["summary"]
+    ResearchRunner._read_evidence_action(runner, "other", {"evidence_id": "e" * 32})
+    assert runner._recent_action_results["other"][-1]["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_discovery_chooser_prompt_stays_compact() -> None:
+    from types import SimpleNamespace
+
+    captured: dict[str, str] = {}
+
+    class Model:
+        is_configured = True
+
+        async def call(self, session_id, *, system, user, **k):
+            captured["user"] = user
+            return SimpleNamespace(content={"paths": []})
+
+    runner = SimpleNamespace(model=Model(), _cancelled=False, _pause_requested=False)
+    choose = ResearchRunner._discovery_chooser(runner, "s1")
+    frontier = [
+        {"path": f"/gp/bestsellers/books/{i}", "label": "Category " * 12,
+         "parent": "x", "depth": i % 4, "kind": "bsr_category"}
+        for i in range(60)
+    ]
+    summary = {
+        "categories_measured": 20, "minimum_required": 20, "depth_reached": 2,
+        "measured_so_far": [
+            {"category": f"Cat {i}", "strength": 0.5, "basis": "measured",
+             "extra": "x" * 200}
+            for i in range(20)
+        ],
+    }
+    await choose(frontier, summary)
+    user = captured["user"]
+    assert len(user) <= 8_000
+    assert user.startswith("DISCOVERY FRONTIER: ")
+    assert '"frontier_total":60' in user
+    assert '"basis"' not in user  # measured rows are reduced to category + score
+
+
 # ------------------------------------------------------------------ accounting
 def _runner(db, **attrs: Any) -> Any:
     runner = SimpleNamespace(

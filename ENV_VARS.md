@@ -185,6 +185,7 @@ quality gate or the verification engine.
 | `DISCOVERY_MAX_MARKETPLACES` | no | `1` | Marketplaces explored — keep `1` on a 2-core box |
 | `DISCOVERY_TIME_BUDGET_SECONDS` | no | `1800` | Wall-clock cap for the whole exploration |
 | `DISCOVERY_MAX_AI_PROMPTS` | no | `10` | Model calls that direct the walk (`0` = deterministic breadth-first only) |
+| `EVIDENCE_PROMPT_BUDGET_CHARS` | no | `60000` | Character budget for the repeated EVIDENCE SO FAR prompt section. Newest records stay full while they fit; older or bulky records keep their id and measured summary. The model can call `read_evidence` for one full record. `0` = uncapped (old behaviour) |
 | `EVIDENCE_AUDIT_ENABLED` | no | `true` | Audit every claim's cited evidence for relevance, marketplace and claim accuracy before verification reads it; wrong links are removed and the claim drops to unsupported |
 | `CRITIC_ENABLED` | no | `true` | Independent critic that challenges the evidence, proposes alternative explanations and tries to disprove promising opportunities. It never browses: its assignments are executed by the researcher's audited action executor |
 | `CRITIC_MODEL_NAME` | no | `deepseek-ai/DeepSeek-V4-Flash` | Model family for the critic, deliberately different from the research model. Set it to the provider's exact id |

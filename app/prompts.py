@@ -59,6 +59,117 @@ def _compact(value: Any, limit: int = 0) -> str:
 _DIGEST_RECORD_LIMIT = 0
 
 
+def _evidence_scalar(value: Any, limit: int = 280) -> Any:
+    if isinstance(value, str) and len(value) > limit:
+        return value[: limit - 1] + "…"
+    return value
+
+
+def _compact_evidence_data(value: Any, depth: int = 0) -> tuple[Any, dict[str, int]]:
+    """Keep measured scalars; replace bulky row lists with a count."""
+    if not isinstance(value, dict):
+        return {"value": _evidence_scalar(str(value), 280)}, {}
+    if depth >= 2:
+        return {"_keys": sorted(str(k) for k in value)[:12]}, {}
+    out: dict[str, Any] = {}
+    omitted: dict[str, int] = {}
+    for raw_key, v in value.items():
+        key = str(raw_key)
+        if v is None or isinstance(v, (bool, int, float)):
+            out[key] = v
+        elif isinstance(v, str):
+            out[key] = _evidence_scalar(v)
+        elif isinstance(v, list):
+            if len(v) <= 5 and all(
+                x is None or isinstance(x, (str, int, float, bool)) for x in v
+            ):
+                out[key] = [
+                    _evidence_scalar(x, 120) if isinstance(x, str) else x
+                    for x in v
+                ]
+            else:
+                omitted[key] = len(v)
+        elif isinstance(v, dict):
+            sub, sub_omitted = _compact_evidence_data(v, depth + 1)
+            if sub:
+                out[key] = sub
+            if sub_omitted:
+                omitted[key] = sum(sub_omitted.values())
+        else:
+            out[key] = _evidence_scalar(str(v), 120)
+    return out, omitted
+
+
+def _compact_evidence_record(item: dict[str, Any]) -> dict[str, Any]:
+    """A compact but useful view of one stored evidence record.
+
+    The id, kind, marketplace, url and every scalar measurement stay. Bulky
+    nested arrays (census item rows, search result rows, review bodies) are
+    replaced by their item count; `read_evidence` returns the complete record.
+    """
+    out: dict[str, Any] = {
+        "id": item.get("id"),
+        "kind": item.get("kind"),
+        "marketplace": item.get("marketplace"),
+        "title": _evidence_scalar(str(item.get("title") or ""), 120),
+        "url": str(item.get("url") or "")[:180],
+        "captured_at": item.get("captured_at"),
+    }
+    data, omitted = _compact_evidence_data(item.get("data") or {})
+    if isinstance(data, dict) and data:
+        out["data"] = data
+    if omitted:
+        out.setdefault("data", {})["_omitted"] = omitted
+    out["compact"] = True
+    return out
+
+
+def bound_evidence_digest(
+    items: list[dict[str, Any]] | None, *, budget_chars: int = 60_000
+) -> list[dict[str, Any]]:
+    """Keep the repeated evidence section bounded without dropping any id.
+
+    Items arrive newest first (the store's order). Each record is shown in
+    full while it fits the character budget. Census records are always shown
+    compactly because the MARKET CENSUS section already carries their measured
+    map. Older or larger records keep their id and scalar measurements, with
+    bulky arrays replaced by counts; no record is deleted and every id stays
+    citable. `read_evidence` returns one record's complete stored data.
+    """
+    rows = [r for r in (items or []) if isinstance(r, dict)]
+    if budget_chars <= 0:
+        return rows
+    out: list[dict[str, Any]] = []
+    used = 0
+    for item in rows:
+        kind = str(item.get("kind") or "")
+        if kind == "census":
+            full = _compact_evidence_record(item)
+        else:
+            full = item
+        try:
+            full_len = len(json.dumps(full, ensure_ascii=False, separators=(",", ":"), default=str))
+        except (TypeError, ValueError):
+            full_len = len(str(full))
+        if used + full_len <= budget_chars:
+            out.append(full)
+            used += full_len
+            continue
+        compact = _compact_evidence_record(item)
+        if used + 240 <= budget_chars:
+            out.append(compact)
+            used += 240
+        else:
+            # Still expose the id so old captures remain citable even after
+            # the prompt budget is spent.
+            out.append({
+                "id": item.get("id"),
+                "kind": kind,
+                "compact": True,
+            })
+    return out
+
+
 # ------------------------------------------------------- owner precedence
 def owner_precedence_block(*, notes_field: bool = True) -> str:
     """The owner-over-defaults rule, shared by every system prompt.
@@ -725,11 +836,16 @@ def build_user_prompt(
          for k, v in item.items()}
         for item in (evidence_digest or [])
     ]
-    # No total budget: a truncated evidence list is the one thing the model
-    # cannot work around — a summary of evidence is not evidence.
+    # The runner bounds this repeated section by EVIDENCE_PROMPT_BUDGET_CHARS:
+    # newest records stay full while they fit; older or bulky records keep their
+    # id and scalar measurements, and read_evidence returns one full record.
     parts.append(
-        "\nEVIDENCE SO FAR (structured, redacted; ids are stable — reference them — "
-        "complete: every record this session captured, nothing summarised): "
+        "\nEVIDENCE SO FAR (structured, redacted; ids are stable — reference them. "
+        "Newest records carry their full measured data while they fit the prompt "
+        "budget; older or bulky records keep their id and measured summary, with "
+        "omitted row lists shown as _omitted counts. Nothing is deleted: call "
+        "{\"action\": \"read_evidence\", \"args\": {\"evidence_id\": \"…\"}} "
+        "for one record's complete data. Every id remains citable): "
         + (
             _compact(bounded_evidence)
             if bounded_evidence else "[] (none yet — gather some)"

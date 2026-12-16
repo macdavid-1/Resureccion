@@ -67,6 +67,7 @@ from app.ads_manager import (
     ingest_reply as ingest_ads_reply,
 )
 from app.methodology import (
+    EVIDENCE_ACTIONS,
     EXTERNAL_ACTIONS,
     MAX_BETTER_APPROACHES_PER_RUN,
     MAX_INVENTED_PHASE_DEPTH,
@@ -103,7 +104,7 @@ from app.model_client import (
 )
 from app.owner_messages import OwnerMessageStore
 from app.product_rules import screen_niche
-from app.prompts import build_system_prompt, build_user_prompt
+from app.prompts import bound_evidence_digest, build_system_prompt, build_user_prompt
 from app.quality_gates import QualityGateRunner
 from app.record_edits import RECORD_ACTIONS, RecordEditError, RecordEditor
 from app.recovery import CheckpointStore, ErrorStateStore
@@ -1969,6 +1970,13 @@ class ResearchRunner:
                             session_id, phase, dict(a.get("args") or {})
                         )
                         continue
+                    # Complete stored data for one evidence record whose
+                    # repeated prompt view was compacted to bound token spend.
+                    if action_name in EVIDENCE_ACTIONS:
+                        self._read_evidence_action(
+                            session_id, dict(a.get("args") or {})
+                        )
+                        continue
                     # Record edits (candidate/opportunity/evidence/claim
                     # corrections) are applied through the stores, not the
                     # browser: same journaling, no page involved.
@@ -3167,10 +3175,37 @@ class ResearchRunner:
                 '"add": [{"path": "/b/...", "label": "...", "depth": 2}], '
                 '"why": "one line"}'
             )
-            user = CHOOSER_PROMPT_PREFIX + json.dumps(
-                {"frontier": frontier, "measured": summary, "marketplaces": []},
-                default=str,
-            )[:60_000]
+            # Compact direction payload: path + label + depth is everything
+            # the choice needs. Sending full node dicts and 20 full measured
+            # rows repeated a ~60k-character prompt on every chooser call.
+            frontier_rows = [
+                {
+                    "path": n.get("path"),
+                    "label": str(n.get("label") or "")[:80],
+                    "depth": n.get("depth", 0),
+                }
+                for n in frontier[:32]
+            ]
+            measured_rows = [
+                {
+                    "category": str(row.get("category") or "")[:80],
+                    "strength": row.get("strength"),
+                }
+                for row in (summary.get("measured_so_far") or [])[-8:]
+                if isinstance(row, dict)
+            ]
+            payload = {
+                "frontier": frontier_rows,
+                "frontier_total": len(frontier),
+                "categories_measured": summary.get("categories_measured"),
+                "minimum_required": summary.get("minimum_required"),
+                "depth_reached": summary.get("depth_reached"),
+                "measured_so_far": measured_rows,
+                "marketplaces": [],
+            }
+            user = (CHOOSER_PROMPT_PREFIX + json.dumps(
+                payload, default=str, separators=(",", ":")
+            ))[:8000]
             try:
                 reply = await self.model.call(
                     session_id,
@@ -3182,6 +3217,10 @@ class ResearchRunner:
                 )
             except Exception:
                 return {}
+            try:
+                self._record_model_usage(session_id, reply)
+            except Exception:
+                pass
             content = getattr(reply, "content", None)
             return content if isinstance(content, dict) else {}
 
@@ -5055,6 +5094,46 @@ class ResearchRunner:
         getter = getattr(self.executor.collector, "last_screenshot", None)
         return getter if isinstance(getter, (bytes, type(None))) else None
 
+    def _read_evidence_action(
+        self, session_id: str, args: dict[str, Any]
+    ) -> None:
+        """Return one stored evidence record's complete data to the model.
+
+        The repeated EVIDENCE SO FAR section is bounded, so older records are
+        shown as compact summaries. This action keeps their full data one
+        step away without re-sending every record on every iteration.
+        """
+        eid = str(
+            args.get("evidence_id") or args.get("id") or args.get("evidence") or ""
+        ).strip()
+        entry: dict[str, Any] = {"action": "read_evidence", "ok": False}
+        try:
+            rec = self.browser_evidence.get(eid) if eid else None
+            if rec is None or rec.session_id != session_id:
+                entry["error"] = "evidence record not found for this session"
+            else:
+                payload = rec.to_dict()
+                payload.pop("session_id", None)
+                text = json.dumps(
+                    payload, ensure_ascii=False, separators=(",", ":"), default=str
+                )
+                if len(text) > 60_000:
+                    text = text[:60_000] + "… [record truncated at 60000 chars]"
+                entry.update(ok=True, summary=text)
+        except Exception as exc:
+            entry["error"] = f"read_evidence failed: {type(exc).__name__}: {exc}"[:300]
+        bucket = self._recent_action_results.setdefault(session_id, [])
+        bucket.append(entry)
+        del bucket[:-200]
+        try:
+            self.events.append(
+                session_id, level="info", actor="agent",
+                action="evidence_read",
+                detail={"evidence_id": eid[:80], "ok": bool(entry.get("ok"))},
+            )
+        except Exception:
+            pass
+
     # ------------------------------------------------------- action feedback
     def _note_action_result(
         self, session_id: str, action: str, result: Any, *, error: str | None = None
@@ -5431,7 +5510,7 @@ class ResearchRunner:
         del bucket[:-200]
 
     def _evidence_digest(self, session_id: str) -> list[dict[str, Any]]:
-        """Compact, model-safe digest of recent browser evidence.
+        """Bounded, model-safe digest of recent browser evidence.
 
         Search rows carry a derived ``competition`` sentence: when the model
         regains context here (rather than from the screenshot) it must read
@@ -5464,7 +5543,10 @@ class ResearchRunner:
                 "data": data,
                 "captured_at": e.captured_at,
             })
-        return items
+        budget = int(
+            getattr(self.config, "evidence_prompt_budget_chars", 60_000) or 0
+        )
+        return bound_evidence_digest(items, budget_chars=budget)
 
     def _candidates_digest(self, session_id: str) -> list[dict[str, Any]]:
         """Candidates for the prompt, ordered by headroom (demand ÷

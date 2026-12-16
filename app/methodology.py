@@ -267,6 +267,10 @@ EXTERNAL_ACTIONS: tuple[str, ...] = (
     "goodreads_check",   # independent want-to-read / rating evidence
 )
 
+# On-demand retrieval for the complete stored data of one evidence record
+# whose repeated prompt view was compacted to keep token spend bounded.
+EVIDENCE_ACTIONS: tuple[str, ...] = ("read_evidence",)
+
 # The model's own browser surface — available in EVERY phase (a researcher
 # that can only look where the orchestrator predicted cannot chase what it
 # finds). These are real Playwright operations on a real, persistent page:
@@ -645,7 +649,8 @@ for _ads_phase, _ads_spec in list(SPECS.items()):
     SPECS[_ads_phase] = replace(
         _ads_spec,
         allowed_actions=(
-            tuple(_ads_spec.allowed_actions) + ADS_ACTIONS + SKILL_ACTIONS
+            tuple(_ads_spec.allowed_actions)
+            + ADS_ACTIONS + SKILL_ACTIONS + EVIDENCE_ACTIONS
         ),
     )
 

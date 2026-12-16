@@ -245,6 +245,13 @@ class Config:
         # Model chooser calls per walk: direction, not a gate (0 = deterministic
         # breadth-first only).
         self.discovery_max_ai_prompts = max(0, _int_env("DISCOVERY_MAX_AI_PROMPTS", 10))
+        # Character budget for the repeated EVIDENCE SO FAR prompt section.
+        # Newest captures stay full while they fit; older or bulky records keep
+        # their id and measured summary (read_evidence returns the full record).
+        # 0 = uncapped (the old behaviour).
+        self.evidence_prompt_budget_chars = max(
+            0, _int_env("EVIDENCE_PROMPT_BUDGET_CHARS", 60_000)
+        )
         # Historical intelligence: dated competitor/keyword/category series.
         self.history_enabled = _flag("HISTORY_ENABLED", True)
         self.history_compare_days = max(1, _int_env("HISTORY_COMPARE_DAYS", 120))
