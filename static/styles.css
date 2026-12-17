@@ -668,8 +668,11 @@ table.rt tr:last-child td { border-bottom: none; }
 
 /* The report conversation on its own screen: it owns the viewport instead of
    sharing a scroll with the report above it. */
-.chat-screen { min-height: calc(100vh - 240px); }
-.chat-screen .chat-log { flex: 1 1 auto; max-height: none; }
+.chat-screen {
+  height: calc(100dvh - 300px); min-height: 300px;
+  overflow: hidden;
+}
+.chat-screen .chat-log { flex: 1 1 auto; max-height: none; min-height: 0; }
 
 /* Previous conversations + the run picker of "New chat": both are plain
    lists of rows, the same shape the reports list uses. */

@@ -1275,6 +1275,20 @@
 
   function splitReportSections(md) { return mdToHtml(md); }
 
+  // Keep the conversation panel inside the visible screen so the message box
+  // is always on screen on a phone without scrolling the page to find it.
+  function fitChatScreen() {
+    const panel = $("#rep-chat");
+    if (!panel) return;
+    const docTop = panel.getBoundingClientRect().top + window.scrollY;
+    const vh = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
+    const tab = document.querySelector(".tabbar");
+    const navH = tab ? tab.getBoundingClientRect().height : 0;
+    const room = Math.floor(vh - docTop - navH - 16);
+    panel.style.height = `${Math.max(300, room)}px`;
+    panel.style.minHeight = "0";
+  }
+
   // The conversation gets the whole screen: a long report and a live analyst
   // thread do not fit in one scroll, and the thread is where the owner keeps
   // working after the report has been read.
@@ -1337,6 +1351,7 @@
       $("#chat-form").classList.add("hidden");
       $("#chat-title").textContent = "Analyst chats";
     }
+    fitChatScreen();
     renderChatHistory();
   }
 
@@ -3080,6 +3095,8 @@
       } catch (e) { toast(e.message); }
     });
     $("#tb-record").addEventListener("click", toggleRecording);
+    window.addEventListener("resize", fitChatScreen);
+    if (window.visualViewport) window.visualViewport.addEventListener("resize", fitChatScreen);
     rbBind();
     bindKdspyUpload();
     bindBookScout();
