@@ -47,6 +47,9 @@ class ReportRequest(BaseModel):
 # A voice note is one chat clip: 20 MB of WAV is about 10 minutes of 16 kHz mono.
 MAX_VOICE_BYTES = 20 * 1024 * 1024
 VOICE_FORMATS = ("wav", "mp3")
+# Chat image attachments: at most 4 per turn, 12 MB each before re-encoding.
+MAX_CHAT_IMAGES = 4
+MAX_CHAT_IMAGE_BYTES = 12 * 1024 * 1024
 
 
 class ChatRequest(BaseModel):
@@ -55,6 +58,7 @@ class ChatRequest(BaseModel):
     audio_format: str = "wav"
     audio_duration_ms: int = 0
     waveform: list[float] = []
+    images: list[str] = []
 
 
 def _voice_from_body(body: ChatRequest) -> tuple[bytes | None, str]:
@@ -85,6 +89,52 @@ def _voice_from_body(body: ChatRequest) -> tuple[bytes | None, str]:
     if fmt == "wav" and data[:4] != b"RIFF":
         raise HTTPException(status_code=400, detail="voice note is not a WAV file")
     return data, fmt
+
+
+def _images_from_body(body: ChatRequest) -> list[bytes]:
+    """Decode optional image attachments on a chat turn as JPEG bytes.
+
+    Each entry is a data URL (or raw base64) of a PNG/JPEG/WebP/GIF image. It
+    is re-encoded to a bounded JPEG so the model sees it and the stored copy
+    is safe to replay. Raises 400/413 on bad input.
+    """
+    raw_list = [str(x).strip() for x in (body.images or []) if str(x).strip()]
+    if len(raw_list) > MAX_CHAT_IMAGES:
+        raise HTTPException(
+            status_code=400, detail=f"at most {MAX_CHAT_IMAGES} images per message"
+        )
+    if not raw_list:
+        return []
+    import io
+
+    from PIL import Image
+
+    out: list[bytes] = []
+    for raw in raw_list:
+        if raw.startswith("data:") and "," in raw:
+            raw = raw.split(",", 1)[1]
+        try:
+            data = base64.b64decode(raw, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="image is not valid base64") from exc
+        if not data:
+            raise HTTPException(status_code=400, detail="image is empty")
+        if len(data) > MAX_CHAT_IMAGE_BYTES:
+            raise HTTPException(
+                status_code=413, detail="image is too large (12 MB max per image)"
+            )
+        try:
+            img = Image.open(io.BytesIO(data))
+            img = img.convert("RGB")
+            img.thumbnail((1600, 1600))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=86)
+            out.append(buf.getvalue())
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400, detail="image could not be read (use PNG, JPEG, WebP or GIF)"
+            ) from exc
+    return out
 
 
 def _auth(request: Request) -> None:
@@ -676,10 +726,12 @@ async def ask_report_chat(
     st = _st(request)
     rep = _report_or_404(request, session_id, report_id)
     audio, fmt = _voice_from_body(body)
+    images = _images_from_body(body)
     return await _chat_turn(
         st, session_id, chat_id=report_id, report=rep, message=body.message or "",
         audio_data=audio, audio_format=fmt,
         audio_duration_ms=body.audio_duration_ms, waveform=body.waveform,
+        images=images,
     )
 
 
@@ -694,6 +746,7 @@ async def _chat_turn(
     audio_format: str = "wav",
     audio_duration_ms: int = 0,
     waveform: list[float] | None = None,
+    images: list[bytes] | None = None,
 ) -> dict:
     """One owner turn in one conversation, and the analyst's answer.
 
@@ -707,12 +760,17 @@ async def _chat_turn(
     note alone, type alone, or send both together. The clip is stored as a
     session recording artifact so the bubble in the thread can replay it.
 
+    Image attachments are optional too: the owner may send images alone, with
+    text, with a voice note, or all three. Each image is stored as an artifact
+    so the bubble in the thread can show it again and the analyst can see it.
+
     `chat_id` is also the mini-session scope: a report's chat keeps the report
     id, so mini sessions started before chats existed are still found.
     """
     question = (message or "").strip()
-    if not question and not audio_data:
-        raise HTTPException(status_code=400, detail="message or voice note is required")
+    images = images or []
+    if not question and not audio_data and not images:
+        raise HTTPException(status_code=400, detail="message, voice note or image is required")
     if len(question) > 8_000:
         raise HTTPException(status_code=400, detail="message is too long (8000 characters max)")
 
@@ -725,7 +783,7 @@ async def _chat_turn(
     # starts, stops or queues: it is delivered on its next step. A voice note
     # cannot be delivered as text, so it always gets a normal analyst turn.
     minis = getattr(st, "mini_sessions", None)
-    if minis is not None and question and not audio_data:
+    if minis is not None and question and not audio_data and not images:
         delivered_to = minis.deliver_owner_message(chat_id, question)
         if delivered_to:
             chats.add_chat(session_id, chat_id, role="owner", text=question)
@@ -758,16 +816,35 @@ async def _chat_turn(
             ],
             "size_bytes": len(audio_data),
         }
-    owner_msg = chats.add_chat(
+    if images:
+        image_meta: list[dict[str, Any]] = []
+        for img in images:
+            art = st.artifacts.save_bytes(
+                session_id,
+                kind="other",
+                filename=f"chat-image-{uuid.uuid4().hex}.jpg",
+                data=img,
+                meta={"chat_id": chat_id, "source": "chat_image"},
+            )
+            image_meta.append({
+                "artifact_id": art.id,
+                "content_type": "image/jpeg",
+                "size_bytes": len(img),
+            })
+        owner_meta["images"] = image_meta
+    chats.add_chat(
         session_id, chat_id, role="owner", text=question, meta=owner_meta or None,
     )
     # An untitled conversation is named after the question that opened it.
-    chats.touch(chat_id, title=question or "Voice note")
+    chats.touch(
+        chat_id,
+        title=question or ("Voice note" if audio_data else "Image"),
+    )
     st.events.append(
         session_id, level="info", actor="owner", action="report_question_asked",
         detail={"report_id": getattr(report, "id", "") or chat_id,
                 "chat_id": chat_id, "chars": len(question),
-                "voice": bool(audio_data)},
+                "voice": bool(audio_data), "images": len(images)},
     )
 
     model_question = question
@@ -778,6 +855,16 @@ async def _chat_turn(
         )
         model_question = f"{question}\n\n{note}" if question else (
             "I sent you a voice note. Listen to it and answer what I say."
+        )
+    if images:
+        n = len(images)
+        note = (
+            f"(The owner attached {n} image{'s' if n > 1 else ''} to this message. "
+            "Look at them and answer the question about them.)"
+        )
+        model_question = f"{model_question}\n\n{note}" if model_question else (
+            f"I attached {n} image{'s' if n > 1 else ''}. Look at {'them' if n > 1 else 'it'} "
+            "and tell me what you see about this research."
         )
 
     dossier = await run_in_threadpool(_chat_dossier, st, session_id, report)
@@ -801,6 +888,7 @@ async def _chat_turn(
                 reasoning_effort=getattr(st.config, "chat_reasoning_effort", "low"),
                 audio_data=audio_data,
                 audio_format=audio_format,
+                images=images or None,
             ),
             timeout=timeout,
         )
@@ -1039,6 +1127,33 @@ async def get_chat_voice(chat_id: str, message_id: int, request: Request) -> Fil
     return FileResponse(path, media_type=media)
 
 
+@router.get("/chats/{chat_id}/images/{message_id}/{index}")
+async def get_chat_image(
+    chat_id: str, message_id: int, index: int, request: Request
+) -> FileResponse:
+    """Serve one image attached to an owner message in this chat."""
+    _auth(request)
+    st = _st(request)
+    chat = _chat_or_404(request, chat_id)
+    from app.report_chat import ChatStore
+
+    rows = ChatStore(st.db).list_chat(chat.id)
+    msg = next((m for m in rows if m.id == message_id), None)
+    imgs = ((msg.meta or {}).get("images") if msg is not None else None) or []
+    if index < 0 or index >= len(imgs):
+        raise HTTPException(status_code=404, detail="image not found")
+    artifact_id = str((imgs[index] or {}).get("artifact_id") or "")
+    art = st.artifacts.get(chat.session_id, artifact_id) if artifact_id else None
+    if art is None:
+        raise HTTPException(status_code=404, detail="image not found")
+    from pathlib import Path
+
+    path = Path(art.path)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="image file missing")
+    return FileResponse(path, media_type="image/jpeg")
+
+
 @router.post("/chats/{chat_id}")
 async def ask_chat(chat_id: str, body: ChatTurnRequest, request: Request) -> dict:
     """Ask the analyst in this conversation, continuing its thread."""
@@ -1050,10 +1165,12 @@ async def ask_chat(chat_id: str, body: ChatTurnRequest, request: Request) -> dic
     else:
         rep = None
     audio, fmt = _voice_from_body(body)
+    images = _images_from_body(body)
     out = await _chat_turn(
         st, chat.session_id, chat_id=chat.id, report=rep, message=body.message or "",
         audio_data=audio, audio_format=fmt,
         audio_duration_ms=body.audio_duration_ms, waveform=body.waveform,
+        images=images,
     )
     fresh = _chat_or_404(request, chat_id)
     out["chat"] = _chat_payload(st, fresh, messages=False)

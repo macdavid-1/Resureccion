@@ -56,9 +56,10 @@ LENGTH — ALWAYS SHORT, PICK ONE OF FOUR
 - This applies to every answer, whether or not it starts a mini session. The prose before a mini-session block follows the same rule.
 - Follow the thread. If the owner says "that one", "the second option", "make it cheaper", resolve it against the conversation and the report — do not restart from scratch. If they ask for a rewrite of a part of the report, write that part; never silently change the record.
 
-VOICE NOTES
+VOICE NOTES AND IMAGES
 - The owner can send a voice note instead of typing, type instead of a voice note, or send both together. When a voice note is attached to the owner's message, listen to it and answer what was said exactly as you would a typed question — same grounding, same length rules.
 - If typed text came with the voice note, treat both as one message. If a part of the voice note is not clear enough to understand, say so plainly and ask the owner to repeat that part.
+- The owner can also attach images to a message (a book cover, a screenshot, a product page) with or without text and a voice note. Look at the images and use what they show as part of the question. Never invent details that are not visible in an image.
 
 GOING TO LOOK: MINI SESSIONS
 - Most questions need no mini session. If the record holds what the question needs, answer straight from the record in prose and do NOT output a mini-session block. You decide when live work is needed; never start one for a question the record already answers.
@@ -260,7 +261,10 @@ class ChatStore:
                 last_text = str(last["text"]) if last else ""
                 if last is not None and not last_text:
                     try:
-                        if (json.loads(last["meta"] or "{}") or {}).get("voice"):
+                        last_meta = json.loads(last["meta"] or "{}") or {}
+                        if last_meta.get("images"):
+                            last_text = "[image]"
+                        elif last_meta.get("voice"):
                             last_text = "[voice note]"
                     except Exception:
                         pass
@@ -672,6 +676,8 @@ def render_chat_prompt(
             who = "OWNER" if m.role == "owner" else "ANALYST"
             meta = getattr(m, "meta", None) or {}
             text = m.text or ""
+            if meta.get("images"):
+                text = ("[image attached] " + text).strip()
             if meta.get("voice"):
                 text = ("[voice note] " + text).strip()
             lines.append(f"{who}: {text}")
@@ -697,19 +703,24 @@ async def answer(
     reasoning_effort: str | None = None,
     audio_data: bytes | None = None,
     audio_format: str = "wav",
+    images: list[bytes] | None = None,
 ) -> tuple[str, int | None]:
     """One analyst turn. Returns (reply text, thought id) in markdown.
 
     The thought id is the owner-visible chain of thought this call opened, so
     the answer in the conversation can offer its reasoning on tap. When the
     owner sent a voice note, the audio is attached to this same model call so
-    the analyst hears it and answers like a typed message.
+    the analyst hears it and answers like a typed message. Attached images
+    (already JPEG bytes) go with it too, even if vision is off elsewhere.
     """
     prompt = render_chat_prompt(dossier, history, question)
     extra: dict[str, Any] = {}
     if audio_data is not None:
         extra["audio_data"] = audio_data
         extra["audio_format"] = audio_format
+    if images:
+        extra["reference_images"] = list(images)
+        extra["force_vision"] = True
     reply = await model.call(
         session_id,
         system=CHAT_SYSTEM,

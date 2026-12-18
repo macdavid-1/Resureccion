@@ -1346,16 +1346,21 @@
             <div class="vn-hints" data-vn="hints"></div>
           </div>
         </div>
+        <div class="chat-attach hidden" id="chat-attach" hidden></div>
         <form class="chat-form" id="chat-form">
-          <textarea id="chat-input" rows="2" maxlength="8000" placeholder="e.g. who exactly buys this, and what would make them choose a new book?"></textarea>
+          <button type="button" class="chat-plus" id="chat-plus" aria-label="Attach images" title="Attach images"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+          <span class="chat-div" aria-hidden="true"></span>
+          <textarea id="chat-input" rows="1" maxlength="8000" placeholder="e.g. who exactly buys this, and what would make them choose a new book?"></textarea>
+          <input type="file" id="chat-images" accept="image/png,image/jpeg,image/webp,image/gif" multiple class="hidden">
           <button class="chat-mic-btn" id="chat-mic" type="button" aria-label="Record voice note" title="Record voice note"><svg viewBox="0 0 24 24" class="vn-icon-stroke"><rect x="9" y="2.8" width="6" height="11" rx="3"/><path d="M5.2 11.2a6.8 6.8 0 0 0 13.6 0M12 18v3.2"/></svg></button>
-          <button class="btn small primary" id="chat-send" type="submit">Send</button>
+          <button class="chat-send-btn" id="chat-send" type="submit" aria-label="Send" title="Send"><svg viewBox="0 0 24 24"><path d="M3.3 11.3 20.4 3.9c.75-.33 1.5.42 1.17 1.17l-7.4 17.1c-.33.76-1.4.72-1.68-.07l-2.13-6.1-6.1-2.13c-.78-.28-.82-1.35-.07-1.68z"/></svg></button>
         </form>
       </div>`;
     document.body.appendChild(root);
     document.body.classList.add("chat-open");
     chatVoiceTeardown();
     bindChatVoice();
+    bindChatComposer();
     $("#chat-back").addEventListener("click", () => {
       chatVoiceTeardown();
       stopChatPolling();
@@ -1488,24 +1493,25 @@
   // on the left, like any chat.
   // One chat turn: typed text, a voice note, or both together. Every send path
   // (the form's Send button and the voice recorder's send button) comes here.
-  async function sendChatTurn(text, voice) {
+  async function sendChatTurn(text, voice, attachments = []) {
     const chat = state.chat;
     if (!chat) return false;
     const input = $("#chat-input");
     const send = $("#chat-send");
     if (send.disabled) return false;
     const msg = String(text || "").trim();
-    if (!msg && !voice) return false;
-    const optimistic = {
-      role: "owner", text: msg, created_at: new Date().toISOString(),
-      meta: voice ? { voice: { pending: true, duration_ms: voice.ms, waveform: voice.waveform } } : {},
-    };
+    if (!msg && !voice && !attachments.length) return false;
+    const meta = {};
+    if (voice) meta.voice = { pending: true, duration_ms: voice.ms, waveform: voice.waveform };
+    if (attachments.length) meta.images = attachments.map((a) => ({ pending: true, local_url: a.url }));
+    const optimistic = { role: "owner", text: msg, created_at: new Date().toISOString(), meta };
     chat.messages.push(optimistic);
     renderChat();
-    if (input) input.value = "";
+    if (input) { input.value = ""; input.style.height = ""; }
     send.disabled = true;
-    send.textContent = miniRunning() ? "Sending…" : "Thinking…";
+    send.setAttribute("aria-busy", "true");
     const body = { message: msg };
+    if (attachments.length) body.images = attachments.map((a) => a.dataUrl);
     if (voice) {
       body.audio_base64 = voice.b64;
       body.audio_format = "wav";
@@ -1546,7 +1552,7 @@
       return false;
     } finally {
       send.disabled = false;
-      send.textContent = "Send";
+      send.removeAttribute("aria-busy");
       if (input) input.focus();
     }
   }
@@ -1574,14 +1580,16 @@
       const input = $("#chat-input");
       const send = $("#chat-send");
       if (send.disabled) return;
+      const text = String(input.value || "").trim();
+      if (!text && !chatAttach.files.length && vn.state === "idle") return;
       if (vn.state !== "idle") {
-        // A voice note is recording or paused: send it, with any typed text, together.
+        // A voice note is recording or paused: send it, with any typed text and images, together.
         await vnSend();
         return;
       }
-      const text = String(input.value || "").trim();
-      if (!text) return;
-      await sendChatTurn(text, null);
+      const atts = await collectChatAttachments();
+      if (!atts) return;
+      await sendChatTurn(text, null, atts);
     };
     startChatPolling();
   }
@@ -1899,7 +1907,6 @@
       const watch = $("#mini-last-watch");
       if (watch) watch.addEventListener("click", () => watchMini(last.id));
       if (input) input.placeholder = "e.g. who exactly buys this, and what would make them choose a new book?";
-      if (send && !send.dataset.busy) send.textContent = "Send";
       return;
     }
     host.className = "chat-mini running";
@@ -1945,6 +1952,9 @@
         } else {
           stack.appendChild(buildVoiceWrap(m));
         }
+      }
+      if (!ai && Array.isArray(meta.images) && meta.images.length) {
+        stack.appendChild(buildChatImages(m));
       }
       const text = String(m.text || "");
       if (!voice || text) {
@@ -3380,7 +3390,7 @@
     }
     for (let i = 0; i < list.length; i++) {
       const bar = waveEl.children[i];
-      const h = Math.max(5, Math.round(5 + Math.max(0, Math.min(1, list[i])) * 27));
+      const h = Math.max(4, Math.round(4 + Math.max(0, Math.min(1, list[i])) * 19));
       if (bar.dataset.h !== String(h)) { bar.dataset.h = String(h); bar.style.height = `${h}px`; }
       const on = progress > 0 && (i + 0.5) / list.length <= progress;
       if (bar.classList.contains("on") !== on) bar.classList.toggle("on", on);
@@ -3429,6 +3439,9 @@
     vpReset();
     vnUrls.forEach((u) => { try { URL.revokeObjectURL(u); } catch (e) { /* ignore */ } });
     vnUrls.clear();
+    chatClearAttach();
+    chatImgUrls.forEach((u) => { try { URL.revokeObjectURL(u); } catch (e) { /* ignore */ } });
+    chatImgUrls.clear();
   }
 
   async function vnAcquire() {
@@ -3610,9 +3623,11 @@
     const waveform = waveformOf(pcm);
     const input = $("#chat-input");
     const text = String((input && input.value) || "").trim();
+    const atts = await collectChatAttachments();
+    if (!atts) { vn.sending = false; vn.state = "paused"; paintVoice(); return; }
     try {
       const b64 = await b64FromBlob(wav);
-      await sendChatTurn(text, { b64, ms: durationMs, waveform });
+      await sendChatTurn(text, { b64, ms: durationMs, waveform }, atts);
     } catch (e) {
       toast("Could not send the voice note: " + (e.message || "unknown error"));
     }
@@ -3766,6 +3781,162 @@
       </div>`;
     paintMsgVoice(el, msg);
     return el;
+  }
+
+  // ---------- chat image attachments (the + button) ----------
+  const CHAT_IMG_MAX = 4;
+  const chatAttach = { files: [] };
+  const chatImgUrls = new Set();
+
+  function chatRevokeUrl(u) {
+    if (!u) return;
+    try { URL.revokeObjectURL(u); chatImgUrls.delete(u); } catch (e) { /* ignore */ }
+  }
+
+  function chatClearAttach() {
+    chatAttach.files.forEach((it) => chatRevokeUrl(it.url));
+    chatAttach.files = [];
+    renderChatAttach();
+  }
+
+  function chatAttachAdd(fileList) {
+    const incoming = Array.from(fileList || []).filter((f) => /^image\//.test(f.type || ""));
+    if (!incoming.length) {
+      toast("Only image files can be attached.");
+      return;
+    }
+    let skipped = 0;
+    for (const f of incoming) {
+      if (chatAttach.files.length >= CHAT_IMG_MAX) { skipped += 1; continue; }
+      const url = URL.createObjectURL(f);
+      chatImgUrls.add(url);
+      chatAttach.files.push({ file: f, url });
+    }
+    if (skipped) toast(`You can attach up to ${CHAT_IMG_MAX} images.`);
+    renderChatAttach();
+  }
+
+  function renderChatAttach() {
+    const host = $("#chat-attach");
+    if (!host) return;
+    if (!chatAttach.files.length) { host.hidden = true; host.classList.add("hidden"); host.innerHTML = ""; return; }
+    host.hidden = false;
+    host.classList.remove("hidden");
+    host.innerHTML = chatAttach.files.map((it, i) => `
+      <div class="chat-attach-item">
+        <img src="${it.url}" alt="Attached image ${i + 1}">
+        <button type="button" class="chat-attach-x" data-i="${i}" aria-label="Remove image">✕</button>
+      </div>`).join("");
+  }
+
+  function chatImageDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const max = 1600;
+          const w = img.naturalWidth || 1;
+          const h = img.naturalHeight || 1;
+          const scale = Math.min(1, max / Math.max(w, h));
+          const c = document.createElement("canvas");
+          c.width = Math.max(1, Math.round(w * scale));
+          c.height = Math.max(1, Math.round(h * scale));
+          const ctx = c.getContext("2d");
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, c.width, c.height);
+          ctx.drawImage(img, 0, 0, c.width, c.height);
+          URL.revokeObjectURL(url);
+          resolve(c.toDataURL("image/jpeg", 0.86));
+        } catch (e) {
+          URL.revokeObjectURL(url);
+          reject(e);
+        }
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("Could not read that image.")); };
+      img.src = url;
+    });
+  }
+
+  // Convert pending attachments to data URLs and take them off the composer.
+  // Their preview URLs stay alive for the optimistic bubble until teardown.
+  async function collectChatAttachments() {
+    const items = chatAttach.files.slice();
+    if (!items.length) return [];
+    const out = [];
+    try {
+      for (const it of items) {
+        out.push({ dataUrl: await chatImageDataUrl(it.file), url: it.url });
+      }
+    } catch (e) {
+      toast(e.message || "Could not attach that image.");
+      return null;
+    }
+    chatAttach.files = [];
+    renderChatAttach();
+    return out;
+  }
+
+  function buildChatImages(msg) {
+    const imgs = ((msg.meta || {}).images || []);
+    const wrap = document.createElement("div");
+    wrap.className = "chat-imgs";
+    imgs.forEach((im, idx) => {
+      const cell = document.createElement("div");
+      cell.className = "chat-img";
+      const setImg = (src) => {
+        const el = document.createElement("img");
+        el.src = src;
+        el.alt = `Attached image ${idx + 1}`;
+        cell.innerHTML = "";
+        cell.appendChild(el);
+      };
+      if (im.pending && im.local_url) {
+        setImg(im.local_url);
+      } else {
+        cell.innerHTML = '<div class="spinner"></div>';
+        const chat = state.chat;
+        if (chat) {
+          const url = `/api/chats/${encodeURIComponent(chat.chatId)}/images/${msg.id}/${idx}`;
+          fetch(url, { headers: authHeaders() })
+            .then((r) => { if (!r.ok) throw new Error("image"); return r.blob(); })
+            .then((b) => { const u = URL.createObjectURL(b); chatImgUrls.add(u); setImg(u); })
+            .catch(() => { cell.innerHTML = '<span class="muted" style="font-size:.68rem">image</span>'; });
+        }
+      }
+      wrap.appendChild(cell);
+    });
+    return wrap;
+  }
+
+  function bindChatComposer() {
+    const plus = $("#chat-plus");
+    const fileInput = $("#chat-images");
+    if (plus && fileInput) {
+      plus.addEventListener("click", () => fileInput.click());
+      fileInput.addEventListener("change", () => {
+        chatAttachAdd(fileInput.files);
+        fileInput.value = "";
+      });
+    }
+    const attachHost = $("#chat-attach");
+    if (attachHost) attachHost.addEventListener("click", (ev) => {
+      const x = ev.target.closest(".chat-attach-x");
+      if (!x) return;
+      const i = Number(x.dataset.i);
+      const it = chatAttach.files[i];
+      if (!it) return;
+      chatRevokeUrl(it.url);
+      chatAttach.files.splice(i, 1);
+      renderChatAttach();
+    });
+    const input = $("#chat-input");
+    if (input) {
+      input.addEventListener("input", () => {
+        input.style.height = "auto";
+        input.style.height = `${Math.min(96, Math.max(22, input.scrollHeight))}px`;
+      });
+    }
   }
 
   function bindChatVoice() {

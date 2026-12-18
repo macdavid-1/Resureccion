@@ -408,6 +408,13 @@ bubbles (double check) and replay with **Playing** controls: play/pause,
 progress bar (tap to seek) and playback speed (1x / 1.5x / 2x). Replay uses
 `GET /api/chats/{chat_id}/voice/{message_id}`.
 
+**Images in chat.** The composer is one compact neon pill: **+** attaches up
+to 4 images (PNG, JPEG, WebP, GIF), the text box, the mic and the send
+button. Images can go with text, with a voice note, or alone. They are
+re-encoded to bounded JPEG, stored as session artifacts, shown above the
+owner's bubble, and sent to the model as vision parts on the same analyst
+call. Replay uses `GET /api/chats/{chat_id}/images/{message_id}/{index}`.
+
 ### Mini sessions (`app/mini_session.py`)
 
 Some questions cannot be answered from a finished record: a price that may
