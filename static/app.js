@@ -122,8 +122,17 @@
     refreshSettings();
   }
 
+  // The analyst chat is its own full-screen screen. It covers the topbar, the
+  // Reports heading and the tab bar until the owner closes it.
+  function closeChatScreen() {
+    const el = $("#chat-screen");
+    if (el) el.remove();
+    document.body.classList.remove("chat-open");
+  }
+
   function setView(name) {
     state.view = name;
+    closeChatScreen();
     $$(".view").forEach((v) => v.classList.remove("active"));
     $(name === "research" ? "#v-research" : `#v-${name}`).classList.add("active");
     $$("#tabbar button").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
@@ -1061,6 +1070,8 @@
     // Leaving a report closes its conversation: stop following a mini session
     // in a panel that is no longer on screen.
     stopChatPolling();
+    chatVoiceTeardown();
+    closeChatScreen();
     state.chat = null;
     const body = $("#reports-body");
     // Conversations are reachable without a report: they are grounded in the
@@ -1201,6 +1212,8 @@
     state.reportOpen = { sid, rid, title };
     // The conversation is a screen of its own: leaving it stops its polling.
     stopChatPolling();
+    chatVoiceTeardown();
+    closeChatScreen();
     state.chat = null;
     const body = $("#reports-body");
     body.innerHTML = `<div class="panel"><div class="empty"><div class="spinner"></div></div></div>`;
@@ -1275,20 +1288,6 @@
 
   function splitReportSections(md) { return mdToHtml(md); }
 
-  // Keep the conversation panel inside the visible screen so the message box
-  // is always on screen on a phone without scrolling the page to find it.
-  function fitChatScreen() {
-    const panel = $("#rep-chat");
-    if (!panel) return;
-    const docTop = panel.getBoundingClientRect().top + window.scrollY;
-    const vh = (window.visualViewport && window.visualViewport.height) || window.innerHeight;
-    const tab = document.querySelector(".tabbar");
-    const navH = tab ? tab.getBoundingClientRect().height : 0;
-    const room = Math.floor(vh - docTop - navH - 16);
-    panel.style.height = `${Math.max(300, room)}px`;
-    panel.style.minHeight = "0";
-  }
-
   // The conversation gets the whole screen: a long report and a live analyst
   // thread do not fit in one scroll, and the thread is where the owner keeps
   // working after the report has been read.
@@ -1297,11 +1296,14 @@
   // its own durable thread, and the screen lists them so the owner can go back
   // into one and carry on. "New chat" asks which research run to connect to.
   function openChatScreen(opts = {}) {
-    const body = $("#reports-body");
     if (opts.sid && opts.rid) state.reportOpen = { sid: opts.sid, rid: opts.rid, title: opts.title || "" };
     const fromReport = Boolean(state.reportOpen && state.reportOpen.rid);
-    body.innerHTML = `
-      <div class="spread mt14" style="margin-bottom:10px">
+    closeChatScreen();
+    const root = document.createElement("div");
+    root.id = "chat-screen";
+    root.className = "chat-overlay";
+    root.innerHTML = `
+      <div class="chat-top">
         <button class="btn small ghost" id="chat-back">${fromReport ? "‹ Report" : "‹ Reports"}</button>
         <span class="row" style="gap:8px">
           <button class="btn small ghost" id="chat-history">Chats</button>
@@ -1350,11 +1352,14 @@
           <button class="btn small primary" id="chat-send" type="submit">Send</button>
         </form>
       </div>`;
+    document.body.appendChild(root);
+    document.body.classList.add("chat-open");
     chatVoiceTeardown();
     bindChatVoice();
     $("#chat-back").addEventListener("click", () => {
       chatVoiceTeardown();
       stopChatPolling();
+      closeChatScreen();
       state.chat = null;
       const back = state.reportOpen;
       if (back && back.rid) openReport(back.sid, back.rid, back.title);
@@ -1376,7 +1381,6 @@
       $("#chat-form").classList.add("hidden");
       $("#chat-title").textContent = "Analyst chats";
     }
-    fitChatScreen();
     renderChatHistory();
   }
 
@@ -3825,8 +3829,6 @@
       } catch (e) { toast(e.message); }
     });
     $("#tb-record").addEventListener("click", toggleRecording);
-    window.addEventListener("resize", fitChatScreen);
-    if (window.visualViewport) window.visualViewport.addEventListener("resize", fitChatScreen);
     rbBind();
     bindKdspyUpload();
     bindBookScout();
@@ -3838,6 +3840,9 @@
   }
 
   async function init() {
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
     bindAuth(); bindTabbar(); bindStartResearch();
     if (!localStorage.getItem(TOKEN_KEY)) { showLogin(); return; }
     try {

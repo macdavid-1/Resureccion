@@ -49,9 +49,9 @@ button { font-family: inherit; }
 #app { min-height: 100dvh; display: flex; flex-direction: column; }
 .topbar {
   position: sticky; top: 0; z-index: 40;
-  height: var(--top-h);
+  height: calc(var(--top-h) + env(safe-area-inset-top));
   display: flex; align-items: center; justify-content: space-between;
-  padding: 0 16px;
+  padding: env(safe-area-inset-top) 16px 0;
   background: rgba(0, 0, 0, 0.92);
   border-bottom: 1px solid var(--line);
   backdrop-filter: blur(8px);
@@ -692,13 +692,30 @@ table.rt tr:last-child td { border-bottom: none; }
   .chat-bubble { max-width: 92%; }
 }
 
-/* The report conversation on its own screen: it owns the viewport instead of
-   sharing a scroll with the report above it. */
-.chat-screen {
-  height: calc(100dvh - 300px); min-height: 300px;
-  overflow: hidden;
+/* The analyst chat is a full-screen screen: it sits above the app chrome
+   (topbar, Reports heading, tab bar) and fills the whole viewport. */
+body.chat-open { overflow: hidden; }
+.chat-overlay {
+  position: fixed; inset: 0; z-index: 80;
+  display: flex; flex-direction: column;
+  height: 100dvh; overflow: hidden;
+  background: var(--bg);
+  padding: env(safe-area-inset-top) 12px calc(10px + env(safe-area-inset-bottom));
+}
+.chat-top {
+  flex: none; display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 10px 2px;
+}
+.chat-overlay .chat-list, .chat-overlay .chat-picker { flex: none; margin: 0 0 8px; }
+.chat-overlay .chat-list:not([hidden]) { max-height: 40vh; overflow-y: auto; }
+.chat-overlay .chat-screen {
+  flex: 1 1 auto; min-height: 0; height: auto;
+  display: flex; flex-direction: column; overflow: hidden;
+  border: none; border-radius: 0; background: transparent;
 }
 .chat-screen .chat-log { flex: 1 1 auto; max-height: none; min-height: 0; }
+.chat-overlay .mini-monitor { flex: none; max-height: 45vh; overflow-y: auto; }
+.chat-overlay .chat-form { flex: none; padding-bottom: 6px; }
 
 /* Previous conversations + the run picker of "New chat": both are plain
    lists of rows, the same shape the reports list uses. */
