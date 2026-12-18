@@ -60,6 +60,7 @@ from app.routes import monitoring as monitoring_routes
 from app.routes import owner as owner_routes
 from app.routes import relay as relay_routes
 from app.routes import sessions as session_routes
+from app.routes import tests as tests_routes
 from app.runner_registry import RunnerRegistry
 from app.security import AuthError, AuthService
 from app.sessions import SessionStore
@@ -376,6 +377,7 @@ def create_app() -> FastAPI:
     app.include_router(owner_routes.router)
     app.include_router(intelligence_routes.router)
     app.include_router(ads_routes.router)
+    app.include_router(tests_routes.router)
 
     @app.exception_handler(AuthError)
     async def auth_error_handler(_: Request, exc: AuthError) -> JSONResponse:

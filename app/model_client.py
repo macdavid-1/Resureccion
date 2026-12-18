@@ -344,6 +344,8 @@ class ModelClient:
         screenshot_png: bytes | None = None,
         extra_screenshots_png: list[bytes] | None = None,
         reference_images: list[bytes] | None = None,
+        audio_data: bytes | None = None,
+        audio_format: str = "wav",
         label: str = "Thinking",
         text_mode: bool = False,
         reasoning_effort: str | None = None,
@@ -365,6 +367,11 @@ class ModelClient:
         after it — the owner's uploaded brief images, so an image-only or
         image-steered session actually reaches the model's eyes.
 
+        `audio_data` (WAV or MP3 bytes, with `audio_format`) is sent as an
+        OpenAI-style `input_audio` content part so audio-capable models
+        (MiMo-V2.6-Flash) can hear the recording. It works even when vision
+        is disabled, because audio is not an image.
+
         When the endpoint supports it the request is streamed, so the
         reasoning arrives token by token and the owner can watch it live
         (one thought row per call, labeled `label`). The stream is an
@@ -384,11 +391,12 @@ class ModelClient:
         # A hard visual challenge ALWAYS gets its screenshot: the fast solver
         # exists precisely to look at the image, so MODEL_VISION_ENABLED must
         # not silently blind it.
-        if (force_vision or self.config.model_vision_enabled) and (
+        wants_images = bool(force_vision or self.config.model_vision_enabled) and bool(
             screenshot_png or extra_screenshots_png or reference_images
-        ):
+        )
+        if wants_images or audio_data:
             parts: list[dict[str, Any]] = [{"type": "text", "text": user}]
-            if screenshot_png:
+            if wants_images and screenshot_png:
                 parts.append({
                     "type": "image_url",
                     "image_url": {
@@ -396,7 +404,7 @@ class ModelClient:
                         "detail": "auto",
                     },
                 })
-            for png in (extra_screenshots_png or [])[:MAX_SCREENSHOT_IMAGES_PARTS]:
+            for png in ((extra_screenshots_png or [])[:MAX_SCREENSHOT_IMAGES_PARTS] if wants_images else []):
                 if not png:
                     continue
                 parts.append({
@@ -406,12 +414,20 @@ class ModelClient:
                         "detail": "auto",
                     },
                 })
-            for img in (reference_images or [])[:MAX_REFERENCE_IMAGES_PARTS]:
+            for img in ((reference_images or [])[:MAX_REFERENCE_IMAGES_PARTS] if wants_images else []):
                 parts.append({
                     "type": "image_url",
                     "image_url": {
                         "url": "data:image/jpeg;base64," + base64.b64encode(img).decode("ascii"),
                         "detail": "auto",
+                    },
+                })
+            if audio_data:
+                parts.append({
+                    "type": "input_audio",
+                    "input_audio": {
+                        "data": base64.b64encode(audio_data).decode("ascii"),
+                        "format": (audio_format or "wav").lower(),
                     },
                 })
             user_content = parts

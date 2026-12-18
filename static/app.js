@@ -3075,6 +3075,184 @@
     });
   }
 
+  // ---------- Tests tab: voice note to the model ----------
+  // One clip at a time: record (or pick a file), convert it to 16 kHz mono WAV
+  // in the browser, play it back, then send it to /api/tests/audio.
+  const vt = { wav: null, url: null, recorder: null, stream: null, chunks: [], timer: null, started: 0, sending: false, bound: false };
+
+  function vtStatus(msg, isErr) {
+    const el = $("#vt-status");
+    if (!el) return;
+    el.textContent = msg || "";
+    el.classList.toggle("error-text", !!isErr);
+  }
+
+  function vtStopTimer() {
+    if (vt.timer) { clearInterval(vt.timer); vt.timer = null; }
+  }
+
+  // Encode one rendered mono AudioBuffer as 16-bit PCM WAV.
+  function encodeWav(buf) {
+    const n = buf.length, sr = buf.sampleRate;
+    const data = buf.getChannelData(0);
+    const out = new ArrayBuffer(44 + n * 2);
+    const dv = new DataView(out);
+    const ws = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+    ws(0, "RIFF"); dv.setUint32(4, 36 + n * 2, true); ws(8, "WAVE");
+    ws(12, "fmt "); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+    dv.setUint32(24, sr, true); dv.setUint32(28, sr * 2, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+    ws(36, "data"); dv.setUint32(40, n * 2, true);
+    let o = 44;
+    for (let i = 0; i < n; i++) {
+      const s = Math.max(-1, Math.min(1, data[i] || 0));
+      dv.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      o += 2;
+    }
+    return new Blob([out], { type: "audio/wav" });
+  }
+
+  // Any browser-decodable audio (webm/ogg/mp4 recording or picked file) to WAV.
+  async function audioBlobToWav(blob) {
+    const arr = await blob.arrayBuffer();
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) throw new Error("audio decoding is not supported in this browser");
+    const ctx = new AC();
+    let decoded;
+    try { decoded = await ctx.decodeAudioData(arr); }
+    finally { try { await ctx.close(); } catch {} }
+    const targetRate = 16000;
+    const frames = Math.max(1, Math.ceil((decoded.duration || 0.1) * targetRate));
+    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (!OAC) throw new Error("audio rendering is not supported in this browser");
+    const off = new OAC(1, frames, targetRate);
+    const src = off.createBufferSource();
+    src.buffer = decoded;
+    src.connect(off.destination);
+    src.start(0);
+    const rendered = await off.startRendering();
+    return encodeWav(rendered);
+  }
+
+  function vtUseClip(wavBlob, label) {
+    vtStopTimer();
+    if (vt.url) URL.revokeObjectURL(vt.url);
+    vt.wav = wavBlob;
+    vt.url = URL.createObjectURL(wavBlob);
+    const a = $("#vt-audio");
+    a.src = vt.url;
+    a.classList.remove("hidden");
+    a.load();
+    const secs = Math.max(0.1, (wavBlob.size - 44) / 32000);
+    $("#vt-timer").textContent = fmtElapsed(secs);
+    $("#vt-send").disabled = false;
+    vtStatus(`${label} ready · ${fmtElapsed(secs)} · ${Math.max(1, Math.round(wavBlob.size / 1024))} KB. Play it to check, then send it to MiMo.`);
+  }
+
+  async function vtStart() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+      vtStatus("Recording is not supported in this browser. Use Choose audio file instead.", true);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      vt.stream = stream;
+      vt.chunks = [];
+      const rec = new MediaRecorder(stream);
+      vt.recorder = rec;
+      rec.ondataavailable = (e) => { if (e.data && e.data.size) vt.chunks.push(e.data); };
+      rec.onstop = async () => {
+        vtStopTimer();
+        try { stream.getTracks().forEach((t) => t.stop()); } catch {}
+        vt.stream = null; vt.recorder = null;
+        const blob = new Blob(vt.chunks, { type: rec.mimeType || "audio/webm" });
+        vt.chunks = [];
+        if (!blob.size) { vtStatus("No audio was recorded.", true); return; }
+        vtStatus("Converting recording…");
+        try {
+          const wav = await audioBlobToWav(blob);
+          vtUseClip(wav, "Recording");
+        } catch (e) {
+          vtStatus("Could not convert the recording: " + (e.message || "unknown error"), true);
+        }
+      };
+      rec.start();
+      vt.started = Date.now();
+      $("#vt-timer").textContent = "0:00";
+      $("#vt-record").classList.add("hidden");
+      $("#vt-stop").classList.remove("hidden");
+      vtStatus("Recording… tap Stop when done.");
+      vt.timer = setInterval(() => {
+        $("#vt-timer").textContent = fmtElapsed((Date.now() - vt.started) / 1000);
+      }, 250);
+    } catch (e) {
+      vtStatus("Microphone not available: " + (e.message || e.name || "denied"), true);
+    }
+  }
+
+  function vtStop() {
+    if (vt.recorder && vt.recorder.state !== "inactive") vt.recorder.stop();
+    $("#vt-stop").classList.add("hidden");
+    $("#vt-record").classList.remove("hidden");
+  }
+
+  async function vtSend() {
+    if (!vt.wav || vt.sending) return;
+    vt.sending = true;
+    const btn = $("#vt-send");
+    const old = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Sending…";
+    vtStatus("Sending to MiMo… this can take a few seconds.");
+    try {
+      const b64 = await new Promise((res, rej) => {
+        const r = new FileReader();
+        r.onload = () => { const s = String(r.result || ""); res(s.slice(s.indexOf(",") + 1)); };
+        r.onerror = () => rej(new Error("could not read the audio"));
+        r.readAsDataURL(vt.wav);
+      });
+      const data = await api("/api/tests/audio", {
+        method: "POST",
+        body: JSON.stringify({ audio_base64: b64, format: "wav", prompt: $("#vt-prompt").value || "" }),
+      });
+      const panel = $("#vt-result-panel");
+      panel.classList.remove("hidden");
+      $("#vt-answer").innerHTML = mdToHtml(data.text || "(empty reply)");
+      const bits = [data.model || "model", `${Number(data.elapsed_seconds || 0).toFixed(1)}s`];
+      if (data.completion_tokens) bits.push(`${data.prompt_tokens} in / ${data.completion_tokens} out tokens`);
+      $("#vt-meta").textContent = bits.join(" · ");
+      vtStatus("Answer received.");
+      panel.scrollIntoView({ behavior: "smooth", block: "start" });
+    } catch (e) {
+      vtStatus("Send failed: " + (e.message || "unknown error"), true);
+    } finally {
+      vt.sending = false;
+      btn.disabled = !vt.wav;
+      btn.textContent = old;
+    }
+  }
+
+  function bindVoiceTests() {
+    if (vt.bound || !$("#vt-record")) return;
+    vt.bound = true;
+    $("#vt-record").addEventListener("click", () => void vtStart());
+    $("#vt-stop").addEventListener("click", vtStop);
+    $("#vt-send").addEventListener("click", () => void vtSend());
+    $("#vt-pick").addEventListener("click", () => $("#vt-file").click());
+    $("#vt-file").addEventListener("change", async () => {
+      const f = $("#vt-file").files && $("#vt-file").files[0];
+      $("#vt-file").value = "";
+      if (!f) return;
+      if (f.size > 60 * 1024 * 1024) { vtStatus("That file is too large. Choose one under 60 MB.", true); return; }
+      vtStatus(`Converting ${f.name}…`);
+      try {
+        const wav = await audioBlobToWav(f);
+        vtUseClip(wav, f.name);
+      } catch (e) {
+        vtStatus("Could not read that audio file: " + (e.message || "unknown format"), true);
+      }
+    });
+  }
+
   // ---------- boot ----------
   function bindTabbar() {
     $$("#tabbar button").forEach((b) => b.addEventListener("click", () => setView(b.dataset.view)));
@@ -3095,6 +3273,7 @@
       } catch (e) { toast(e.message); }
     });
     $("#tb-record").addEventListener("click", toggleRecording);
+    bindVoiceTests();
     window.addEventListener("resize", fitChatScreen);
     if (window.visualViewport) window.visualViewport.addEventListener("resize", fitChatScreen);
     rbBind();

@@ -76,7 +76,7 @@ button { font-family: inherit; }
 .tabbar {
   position: fixed; bottom: 0; left: 0; right: 0; z-index: 40;
   height: var(--nav-h);
-  display: grid; grid-template-columns: repeat(5, 1fr);
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
   background: rgba(0, 0, 0, 0.94);
   border-top: 1px solid var(--line);
   backdrop-filter: blur(8px);
@@ -106,7 +106,7 @@ main.content {
 }
 @media (min-width: 760px) {
   main.content { padding-bottom: 48px; }
-  .tabbar { grid-template-columns: repeat(5, 220px); justify-content: center; }
+  .tabbar { grid-template-columns: repeat(auto-fit, 200px); justify-content: center; }
 }
 
 /* ---------- primitives ---------- */
@@ -951,6 +951,19 @@ textarea:focus-visible, select:focus-visible, summary:focus-visible {
    User 1 must never see the owner's browser / KDSpy / monitoring controls.
    The backend refuses them too (role guard); this only keeps the UI honest. */
 body[data-role="user"] .owner-only { display: none !important; }
+
+/* ---------- Tests tab: voice note to the model ---------- */
+.vt-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.vt-audio { display: block; width: 100%; margin-top: 10px; }
+.vt-answer { font-size: 0.86rem; line-height: 1.6; overflow-wrap: anywhere; }
+.vt-answer p { margin: 0 0 8px; }
+.vt-answer p:last-child { margin-bottom: 0; }
+.vt-answer ul, .vt-answer ol { margin: 0 0 8px; padding-left: 20px; }
+.vt-answer li { margin: 3px 0; }
+.vt-answer h1, .vt-answer h2, .vt-answer h3, .vt-answer h4 {
+  font-size: 0.88rem; margin: 6px 0 6px; text-transform: none; letter-spacing: 0;
+}
+#vt-status.error-text { color: var(--danger); }
 
 /* ---------- owner monitoring of User 1 ---------- */
 .mon-range { flex-wrap: wrap; align-items: flex-end; gap: 8px; }

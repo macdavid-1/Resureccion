@@ -396,6 +396,16 @@ the same owner-only thought store the session workspace uses (`GET
 /api/sessions/{id}/thoughts/{thought_id}`), and answers think at
 `CHAT_REASONING_EFFORT` (default `low`).
 
+### Tests tab — voice notes (`app/routes/tests.py`)
+
+An owner-only **Tests** tab sits in the bottom bar. Record a voice note (or
+pick an audio file), play it back, optionally add an instruction, and send it
+to the primary model. The browser converts the clip to 16 kHz mono WAV and
+posts it to `POST /api/tests/audio`; the backend sends it as an
+`input_audio` content part to MiMo-V2.6-Flash and returns its markdown answer
+with the model name, elapsed time and token counts. Nothing is stored in a
+research session. This is an experiment surface only.
+
 ### Mini sessions (`app/mini_session.py`)
 
 Some questions cannot be answered from a finished record: a price that may
