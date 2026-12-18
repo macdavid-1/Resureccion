@@ -6606,13 +6606,23 @@ class ResearchRunner:
                 evidence_index=evidence_index,
             )
             report = draft
-            if draft is not None and not (draft.removed_numbers or draft.removed_figures):
+            too_long = draft is not None and draft.words > 400
+            if (
+                draft is not None
+                and not (draft.removed_numbers or draft.removed_figures)
+                and not too_long
+            ):
                 break
             if attempt < attempts:
                 prompt = correction_prompt(
                     ctx,
                     draft.removed_numbers if draft else [],
                     draft.removed_figures if draft else [],
+                    length_note=(
+                        f"the report was {draft.words} words long and must be "
+                        "300–400 words"
+                        if too_long and draft is not None else ""
+                    ),
                 )
         if report is None:
             self.events.append(

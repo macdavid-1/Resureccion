@@ -784,9 +784,18 @@ table.rt tr:last-child td { border-bottom: none; }
 /* The analyst chat lives in its own Chats tab, not in an overlay. */
 .chat-screen-wrap { display: flex; flex-direction: column; }
 .chat-top {
-  flex: none; display: flex; align-items: center; justify-content: space-between;
-  gap: 8px; padding: 2px 2px 10px;
+  flex: none; display: flex; align-items: center; gap: 8px;
+  padding: 0 0 8px;
 }
+.chat-top-title {
+  flex: 1; min-width: 0; font-size: 0.92rem; font-weight: 600;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.chat-top .btn.small { min-height: 34px; white-space: nowrap; }
+.chat-top-actions { flex: none; gap: 6px; }
+.chat-top-actions .btn { padding-left: 11px; padding-right: 11px; }
+.rep-actions { flex-wrap: wrap; justify-content: flex-end; }
+.rep-actions .btn.on { color: #cfd4ff; border-color: #6f7bff; }
 .chat-screen-wrap .chat-list, .chat-screen-wrap .chat-picker { flex: none; margin: 0 0 8px; }
 .chat-screen-wrap .chat-list:not([hidden]) { max-height: 46vh; overflow-y: auto; }
 .chat-screen-wrap .mini-monitor { flex: none; max-height: 45vh; overflow-y: auto; }

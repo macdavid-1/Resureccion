@@ -112,6 +112,25 @@ class ReportStore:
             ).fetchall()
         return [self._row(r) for r in rows]
 
+    def set_meta(self, report_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
+        """Merge `patch` into one report's meta JSON; None if it does not exist."""
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT meta FROM reports WHERE id = ?", (report_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                meta = json.loads(row["meta"] or "{}")
+            except Exception:
+                meta = {}
+            meta.update(patch)
+            conn.execute(
+                "UPDATE reports SET meta = ? WHERE id = ?",
+                (json.dumps(meta), report_id),
+            )
+        return meta
+
     def read_markdown(self, report: Report) -> str:
         path = Path(report.body_path)
         if not path.is_file():

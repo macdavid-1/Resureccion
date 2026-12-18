@@ -88,6 +88,8 @@ def speakable_text(markdown: str) -> str:
     # Images keep their alt text; citations disappear; links keep their label.
     text = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", text)
     text = re.sub(r"\[ev:[^\]]*\]\([^)]*\)", "", text, flags=re.IGNORECASE)
+    # Saved report citations are links labelled "evidence": never read aloud.
+    text = re.sub(r"\[evidence\]\([^)]*\)", "", text, flags=re.IGNORECASE)
     text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
     # Inline markdown.
     text = text.replace("`", "").replace("**", "")

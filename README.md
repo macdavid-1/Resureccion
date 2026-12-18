@@ -349,7 +349,8 @@ the candidate ledger with rejection reasons, the verification verdicts, the
 measured finalist deep dives and every captured screenshot — and the model
 decides what matters, how to organise it and what to say. Each mode is framed
 differently (answering a brief, addressing supplied keywords, or explaining an
-autonomous discovery).
+autonomous discovery). Every full report is **300–400 words** (title, citations
+and screenshot captions excluded); a longer draft gets a corrective retry.
 
 Guardrails stay deterministic:
 
@@ -434,6 +435,17 @@ valid step, 160 kbps). The first Listen or Download generates the MP3 once
 (`POST /api/chats/{chat_id}/messages/{message_id}/speech`), stores it as a
 session recording artifact, and later taps replay the stored file
 (`GET .../speech`, `?download=1` for the attachment).
+
+**Listen to a full report.** The report screen has the same **Listen** and
+**Download audio** actions. They use the same voice and MP3 pipeline as chat
+replies: the report markdown is spoken, stored once as a session recording
+artifact, and replayed on later taps (`POST
+/api/sessions/{session_id}/reports/{report_id}/speech`, `GET .../speech`,
+`?download=1` for `research-report-{report_id}.mp3`).
+
+**Chats header.** The conversation top bar is one compact row: back button,
+chat title, **Chats** and **+** (new chat). The extra panel heading and subtitle
+were removed to leave more room for messages.
 
 **Voice notes for Directed research.** The Directed brief takes typed text,
 reference images and/or a voice note. Tap the brief's mic to record a clip;

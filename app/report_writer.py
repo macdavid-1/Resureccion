@@ -52,7 +52,8 @@ WHAT THE REPORT MUST DELIVER
 6. When the dossier carries an `intelligence` section, use it as the report's stress test: state each recommended opportunity's real weaknesses and how it could FAIL (the strongest objection from the independent critique, the dimensions still unlabelled or measured only as estimates, the competitor move that would close the gap), and say which niches are being watched rather than recommended, and why. Keep the labels honest — a measured fact, a third-party estimate and your own opinion must never read as the same thing.
 
 HOW TO WRITE
-- Concise but detailed and engaging: dense, specific, confident prose. No filler, no restating the brief, no generic publishing advice. Say the thing.
+- LENGTH — HARD LIMIT: the whole report is 300 to 400 words when spoken, not counting the title, evidence citations or screenshot captions. Never exceed 400 words. Be selective: keep only what helps the owner decide and act. A few words over is fine; never cut off a sentence or a citation.
+- Dense, specific, confident prose. No filler, no restating the brief, no generic publishing advice. Say the thing.
 - Markdown. Start with exactly one H1 title line: `# <title the report>`. Use `##` sections that fit THESE findings, and `###` for the individual opportunities. Short paragraphs, bullets where they help, a small table when it makes numbers easier to read.
 - Every load-bearing claim carries its evidence: append `[ev:ID]` right after the sentence or bullet it supports, using ids from the dossier. Do not decorate every sentence — support the ones that matter.
 - Use only figures that appear verbatim in the dossier. Do NOT compute new numbers (percentages, differences, averages, rates). If a figure was not measured, say so plainly instead of estimating it.
@@ -658,13 +659,15 @@ def user_prompt(ctx: dict[str, Any]) -> str:
             "analyst's account of the whole opportunity, updated to today."
             if ctx.get("prior_runs") else ""
         )
-        + " Reply with the report markdown only."
+        + " Keep the whole report to 300–400 words. Reply with the report markdown only."
     )
 
 
 def correction_prompt(ctx: dict[str, Any], removed_numbers: list[str],
-                      removed_figures: list[str]) -> str:
+                      removed_figures: list[str], length_note: str = "") -> str:
     bits = []
+    if length_note:
+        bits.append(length_note)
     if removed_numbers:
         bits.append(
             "these figures did not appear anywhere in the dossier and were "
@@ -683,7 +686,7 @@ def correction_prompt(ctx: dict[str, Any], removed_numbers: list[str],
         + "; ".join(bits)
         + ". Rewrite it using ONLY figures and evidence ids present in the "
         "dossier. Do not compute new numbers. Keep the same analytical quality "
-        "and length. Reply with the report markdown only."
+        "and the 300–400 word limit. Reply with the report markdown only."
     )
 
 
@@ -796,8 +799,23 @@ def normalize_report(
         removed_figures=removed_figures,
         removed_evidence=removed_evidence,
         removed_numbers=removed_numbers,
-        words=len(re.findall(r"[A-Za-z0-9']+", grounded)),
+        words=_prose_words(grounded),
     )
+
+
+def _prose_words(markdown: str) -> int:
+    """Words the owner reads: no image URLs/captions, no citation links."""
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", markdown or "")
+
+    def _link(m: re.Match[str]) -> str:
+        target = m.group(2)
+        if "/evidence/" in target or "/artifacts/" in target:
+            return " "
+        return m.group(1)
+
+    text = re.sub(r"\[([^\]]+)\]\(([^)]*)\)", _link, text)
+    text = re.sub(r"https?://\S+", " ", text)
+    return len(re.findall(r"[A-Za-z0-9']+", text))
 
 
 def allowed_for(ctx: dict[str, Any]) -> set[str]:

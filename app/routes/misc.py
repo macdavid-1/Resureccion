@@ -498,6 +498,135 @@ async def download_report(session_id: str, report_id: str, request: Request) -> 
     return FileResponse(path, media_type="text/markdown", filename=path.name)
 
 
+# One lock per report so a double tap cannot start two speech generations.
+_report_speech_locks: dict[str, asyncio.Lock] = {}
+
+
+def _report_or_404(st: Any, session_id: str, report_id: str) -> Any:
+    rep = st.reports.get(session_id, report_id)
+    if rep is None:
+        raise HTTPException(status_code=404, detail="report not found")
+    return rep
+
+
+def _report_speech_existing(st: Any, session_id: str, rep: Any) -> tuple[dict[str, Any], Any] | None:
+    """The stored spoken version of a report, if it was generated already."""
+    meta = rep.meta if isinstance(getattr(rep, "meta", None), dict) else {}
+    speech = meta.get("speech") if isinstance(meta.get("speech"), dict) else {}
+    artifact_id = str(speech.get("artifact_id") or "")
+    if not artifact_id:
+        return None
+    art = st.artifacts.get(session_id, artifact_id)
+    if art is None:
+        return None
+    from pathlib import Path
+
+    if not Path(art.path).is_file():
+        return None
+    return speech, art
+
+
+@router.post("/sessions/{session_id}/reports/{report_id}/speech")
+async def generate_report_speech(
+    session_id: str, report_id: str, request: Request
+) -> dict:
+    """Speak a full research report (or reuse its stored MP3).
+
+    Listen and Download audio both call this. The report's markdown is spoken
+    with DeepInfra's XiaomiMiMo/MiMo-V2.5-tts-voicedesign using the fixed
+    narrator description, encoded as MP3 and stored as a session recording
+    artifact. The artifact id goes into the report meta, so a second Listen or
+    Download replays the same file instead of calling the model again.
+    """
+    _auth(request)
+    st = _st(request)
+    _session_or_404(request, session_id)
+    rep = _report_or_404(st, session_id, report_id)
+    url = f"/api/sessions/{session_id}/reports/{report_id}/speech"
+    existing = _report_speech_existing(st, session_id, rep)
+    if existing is not None:
+        speech, _art = existing
+        return {"speech": {**speech, "url": url}, "cached": True}
+    lock = _report_speech_locks.setdefault(f"{session_id}:{report_id}", asyncio.Lock())
+    async with lock:
+        # A second tap may have finished while this one waited on the lock.
+        fresh = _report_or_404(st, session_id, report_id)
+        existing = _report_speech_existing(st, session_id, fresh)
+        if existing is not None:
+            speech, _art = existing
+            return {"speech": {**speech, "url": url}, "cached": True}
+        api_key = str(getattr(st.config, "model_api_key", "") or "").strip()
+        if not api_key:
+            raise HTTPException(
+                status_code=503,
+                detail="MODEL_API_KEY is not set — voice playback needs the DeepInfra key.",
+            )
+        try:
+            markdown = st.reports.read_markdown(fresh)
+        except ReportError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        from app.speech import SpeechError, synthesize_reply_speech
+
+        timeout = float(getattr(st.config, "speech_timeout_seconds", 180) or 180)
+        try:
+            mp3 = await synthesize_reply_speech(
+                markdown, api_key=api_key, timeout=timeout
+            )
+        except SpeechError as exc:
+            raise HTTPException(
+                status_code=502, detail=str(exc) or "speech generation failed"
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - surfaced to the owner
+            raise HTTPException(
+                status_code=502,
+                detail=f"speech generation failed: {type(exc).__name__}: {exc}",
+            ) from exc
+        artifact = st.artifacts.save_bytes(
+            session_id,
+            kind="recording",
+            filename=f"report-{report_id}-{uuid.uuid4().hex[:8]}.mp3",
+            data=mp3,
+            meta={
+                "report_id": report_id,
+                "source": "report_speech",
+                "bitrate": "155k",
+            },
+        )
+        speech = {
+            "artifact_id": artifact.id,
+            "format": "mp3",
+            "bitrate": "155k",
+            "size_bytes": len(mp3),
+        }
+        st.reports.set_meta(report_id, {"speech": speech})
+        st.events.append(
+            session_id, level="info", actor="system",
+            action="report_speech_generated",
+            detail={"report_id": report_id, "bytes": len(mp3)},
+        )
+        return {"speech": {**speech, "url": url}, "cached": False}
+
+
+@router.get("/sessions/{session_id}/reports/{report_id}/speech")
+async def get_report_speech(
+    session_id: str, report_id: str, request: Request, download: bool = False
+) -> FileResponse:
+    """Stream the generated MP3 of one report (attachment when download=1)."""
+    _auth(request)
+    st = _st(request)
+    _session_or_404(request, session_id)
+    rep = _report_or_404(st, session_id, report_id)
+    found = _report_speech_existing(st, session_id, rep)
+    if found is None:
+        raise HTTPException(status_code=404, detail="speech not generated yet")
+    from pathlib import Path
+
+    _speech, art = found
+    path = Path(art.path)
+    filename = f"research-report-{report_id}.mp3" if download else None
+    return FileResponse(path, media_type="audio/mpeg", filename=filename)
+
+
 @router.get("/sessions/{session_id}/reports/{report_id}/model")
 async def get_report_model(session_id: str, report_id: str, request: Request) -> dict:
     """The structured report model (JSON) — the editable source of the report."""

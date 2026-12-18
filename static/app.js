@@ -1090,6 +1090,7 @@
     stopChatPolling();
     chatVoiceTeardown();
     closeChatScreen();
+    reportSpeechStop();
     state.chat = null;
     const body = $("#reports-body");
     // Conversations are reachable without a report: they are grounded in the
@@ -1232,6 +1233,7 @@
     stopChatPolling();
     chatVoiceTeardown();
     closeChatScreen();
+    reportSpeechStop();
     state.chat = null;
     const body = $("#reports-body");
     body.innerHTML = `<div class="panel"><div class="empty"><div class="spinner"></div></div></div>`;
@@ -1260,9 +1262,11 @@
       body.innerHTML = `
         <div class="spread mt14" style="margin-bottom:10px">
           <button class="btn small ghost" id="rep-back">‹ All reports</button>
-          <span class="row">
+          <span class="row rep-actions">
             <button class="btn small primary" id="rep-chat-open">💬 Ask the analyst</button>
             <span id="rep-followup"></span>
+            <button class="btn small" id="rep-listen">Listen</button>
+            <button class="btn small" id="rep-audio-dl">Download audio</button>
             <a class="btn small ghost" href="/api/sessions/${esc(sid)}/reports/${esc(rid)}/model" target="_blank" rel="noopener">Model</a>
             <button class="btn small primary" id="rep-pdf">Export PDF</button>
             <a class="btn small" href="/api/sessions/${esc(sid)}/reports/${esc(rid)}/file" target="_blank" rel="noopener">Download</a>
@@ -1274,6 +1278,33 @@
         <div class="section report-body" id="rep-body">${sections}</div></div>`;
       $("#rep-back").addEventListener("click", renderReportsView);
       $("#rep-pdf").addEventListener("click", () => exportPdf(sid, rid));
+      const reportKey = `${sid}:${rid}`;
+      const listenBtn = $("#rep-listen");
+      const paintReportListen = (key, st) => {
+        if (!listenBtn || !listenBtn.isConnected || key !== reportKey) return;
+        listenBtn.disabled = st === "generating";
+        listenBtn.textContent = st === "generating" ? "Generating…" : st === "playing" ? "Playing — tap to stop" : "Listen";
+        listenBtn.classList.toggle("on", st === "playing");
+      };
+      paintReportListen(reportKey, reportSpeechState(reportKey));
+      listenBtn.addEventListener("click", () => {
+        void reportSpeechListen(sid, rid, paintReportListen);
+      });
+      const audioDlBtn = $("#rep-audio-dl");
+      audioDlBtn.addEventListener("click", async () => {
+        if (audioDlBtn.disabled) return;
+        audioDlBtn.disabled = true;
+        audioDlBtn.textContent = "Preparing…";
+        try {
+          await reportSpeechDownload(sid, rid);
+          audioDlBtn.textContent = "Audio downloaded";
+          toast("Audio download started");
+        } catch (e) {
+          audioDlBtn.disabled = false;
+          audioDlBtn.textContent = "Download audio";
+          toast(e.message || "Could not download the audio");
+        }
+      });
       $("#rep-chat-open").addEventListener(
         "click", () => openChatScreen({ sid, rid, title: report.title || title })
       );
@@ -1318,6 +1349,7 @@
     else if (!opts.sid && !opts.chatId) state.reportOpen = null;
     const fromReport = Boolean(state.reportOpen && state.reportOpen.rid);
     closeChatScreen();
+    reportSpeechStop();
     activateView("chats");
     const root = document.createElement("div");
     root.id = "chat-screen";
@@ -1325,16 +1357,15 @@
     root.innerHTML = `
       <div class="chat-top">
         <button class="btn small ghost" id="chat-back">${fromReport ? "‹ Report" : "‹ Reports"}</button>
-        <span class="row" style="gap:8px">
+        <h2 class="chat-top-title" id="chat-title">Ask the analyst</h2>
+        <span class="row chat-top-actions">
           <button class="btn small ghost" id="chat-history">Chats</button>
-          <button class="btn small primary" id="chat-new">+ New chat</button>
+          <button class="btn small primary" id="chat-new" aria-label="New chat" title="New chat">+</button>
         </span>
       </div>
       <div class="chat-list" id="chat-list" hidden></div>
       <div class="panel chat-picker" id="chat-picker" hidden></div>
       <div class="panel chat-panel chat-screen" id="rep-chat">
-        <div class="panel-h"><h2 style="text-transform:none;letter-spacing:0" id="chat-title">Ask the analyst</h2>
-          <span class="muted" style="font-size:0.72rem" id="chat-sub">answered from this run's whole record</span></div>
         <div class="mini-monitor" id="mini-monitor" hidden>
           <div class="mini-monitor-head" id="mm-head"></div>
           <div class="mini-monitor-body">
@@ -2013,6 +2044,90 @@
     }
     renderMiniStrip();
     scrollChat(log);
+  }
+
+  // ---------- spoken research reports ----------
+  // Listen and Download audio on the full report use the same DeepInfra voice
+  // as analyst replies; the server stores the MP3 after the first generation.
+  const reportSpeech = { audio: null, url: "", key: "", busy: "", notify: null };
+
+  function reportSpeechUrl(sid, rid) {
+    return `/api/sessions/${encodeURIComponent(sid)}/reports/${encodeURIComponent(rid)}/speech`;
+  }
+  function reportSpeechState(key) {
+    if (reportSpeech.busy === key) return "generating";
+    if (reportSpeech.key === key) return "playing";
+    return "idle";
+  }
+  function reportSpeechNotify(key) {
+    const fn = reportSpeech.notify;
+    if (fn) { try { fn(key, reportSpeechState(key)); } catch (e) { /* ignore */ } }
+  }
+  function reportSpeechStop() {
+    const p = reportSpeech;
+    const prevKey = p.key;
+    if (p.audio) { try { p.audio.onended = null; p.audio.onerror = null; p.audio.pause(); } catch (e) { /* ignore */ } }
+    if (p.url) { try { URL.revokeObjectURL(p.url); } catch (e) { /* ignore */ } }
+    p.audio = null; p.url = ""; p.key = "";
+    if (prevKey) reportSpeechNotify(prevKey);
+  }
+  async function reportSpeechListen(sid, rid, notify) {
+    const key = `${sid}:${rid}`;
+    reportSpeech.notify = notify;
+    if (reportSpeech.key === key) { reportSpeechStop(); return; }
+    if (reportSpeech.busy === key) return;
+    reportSpeechStop();
+    reportSpeech.busy = key;
+    reportSpeechNotify(key);
+    try {
+      await api(reportSpeechUrl(sid, rid), { method: "POST" });
+      const res = await fetch(reportSpeechUrl(sid, rid), { headers: authHeaders() });
+      if (!res.ok) {
+        let detail = res.statusText;
+        try { detail = (await res.json()).detail ?? detail; } catch {}
+        throw new Error(detail || "could not load the audio");
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      reportSpeech.busy = "";
+      const audio = new Audio(url);
+      reportSpeech.audio = audio; reportSpeech.url = url; reportSpeech.key = key;
+      audio.onended = () => { if (reportSpeech.audio === audio) reportSpeechStop(); };
+      audio.onerror = () => {
+        if (reportSpeech.audio === audio) reportSpeechStop();
+        toast("Could not play the voice audio");
+      };
+      reportSpeechNotify(key);
+      try {
+        await audio.play();
+      } catch (err) {
+        toast("Could not play the audio: " + (err.message || "playback blocked"));
+        if (reportSpeech.audio === audio) reportSpeechStop();
+      }
+    } catch (e) {
+      reportSpeech.busy = "";
+      reportSpeechNotify(key);
+      toast(e.message || "Could not generate the audio");
+    }
+  }
+  async function reportSpeechDownload(sid, rid) {
+    await api(reportSpeechUrl(sid, rid), { method: "POST" });
+    const res = await fetch(`${reportSpeechUrl(sid, rid)}?download=1`, { headers: authHeaders() });
+    if (!res.ok) {
+      let detail = res.statusText;
+      try { detail = (await res.json()).detail ?? detail; } catch {}
+      throw new Error(detail || "could not download the audio");
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `research-report-${rid}.mp3`;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => { try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ } }, 30000);
   }
 
   // ---------- long-press menu on an analyst reply ----------
