@@ -400,8 +400,9 @@ have moved, whether a book still exists, a phrase nobody searched, a niche this
 run never touched. For those the analyst can run a **mini session** — a small,
 focused piece of live work inside the same conversation.
 
-- **The model decides, from the conversation.** When an answer needs a live
-  measurement (or the owner says "go and check"), the analyst ends its reply
+- **The model decides, from the conversation.** If the record answers the
+  question, the analyst answers straight from the record. Only when an answer
+  needs a live measurement (or the owner says "go and check"), the analyst ends its reply
   with a `mini-session` block (`{"goal", "title"}`). The block is parsed out
   (never shown as text) and the session starts immediately — there is no yes/no
   card and no purpose prompt: the owner's message was the instruction. The

@@ -1859,7 +1859,7 @@
     if (!log || !chat) return;
     log.innerHTML = "";
     if (!chat.messages.length) {
-      log.innerHTML = `<div class="chat-empty">Ask anything about this research — the books, the numbers, the buyers, what to do next. It remembers the conversation. When it needs a live measurement, it goes and takes it.</div>`;
+      log.innerHTML = `<div class="chat-empty">Ask anything about this research — the books, the numbers, the buyers, what to do next. It remembers the conversation.</div>`;
       renderMiniStrip();
       return;
     }
