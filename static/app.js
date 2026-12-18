@@ -122,23 +122,40 @@
     refreshSettings();
   }
 
-  // The analyst chat is its own full-screen screen. It covers the topbar, the
-  // Reports heading and the tab bar until the owner closes it.
+  // The analyst chat lives in its own tab (Chats). It is not an overlay: the
+  // normal top bar and tab bar stay visible around it.
   function closeChatScreen() {
     const el = $("#chat-screen");
     if (el) el.remove();
-    document.body.classList.remove("chat-open");
+    const host = $("#chats-body");
+    if (host) host.innerHTML = "";
   }
 
-  function setView(name) {
+  // Switch the visible view and the active tab button (no data loading).
+  function activateView(name) {
     state.view = name;
-    closeChatScreen();
     $$(".view").forEach((v) => v.classList.remove("active"));
     $(name === "research" ? "#v-research" : `#v-${name}`).classList.add("active");
     $$("#tabbar button").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
+  }
+
+  function setView(name) {
+    // Leaving the Chats tab closes its open conversation and stops its polls.
+    if (state.view === "chats" && name !== "chats") {
+      chatVoiceTeardown();
+      stopChatPolling();
+      closeChatScreen();
+      state.chat = null;
+    }
+    activateView(name);
     $("#tb-context").textContent =
       name === "research" && state.current ? state.current.name :
       name === "live" && state.liveSessionId ? liveSessionName() : "";
+    if (name === "chats") {
+      if (!$("#chat-screen")) openChatScreen({});
+      else startChatPolling();
+      return;
+    }
     if (name === "sessions") renderSessionsView();
     if (name === "live") renderLiveView();
     if (name === "reports") renderReportsView();
@@ -1297,11 +1314,13 @@
   // into one and carry on. "New chat" asks which research run to connect to.
   function openChatScreen(opts = {}) {
     if (opts.sid && opts.rid) state.reportOpen = { sid: opts.sid, rid: opts.rid, title: opts.title || "" };
+    else if (!opts.sid && !opts.chatId) state.reportOpen = null;
     const fromReport = Boolean(state.reportOpen && state.reportOpen.rid);
     closeChatScreen();
+    activateView("chats");
     const root = document.createElement("div");
     root.id = "chat-screen";
-    root.className = "chat-overlay";
+    root.className = "chat-screen-wrap";
     root.innerHTML = `
       <div class="chat-top">
         <button class="btn small ghost" id="chat-back">${fromReport ? "‹ Report" : "‹ Reports"}</button>
@@ -1356,8 +1375,7 @@
           <button class="chat-send-btn" id="chat-send" type="submit" aria-label="Send" title="Send"><svg viewBox="0 0 24 24"><path d="M3.3 11.3 20.4 3.9c.75-.33 1.5.42 1.17 1.17l-7.4 17.1c-.33.76-1.4.72-1.68-.07l-2.13-6.1-6.1-2.13c-.78-.28-.82-1.35-.07-1.68z"/></svg></button>
         </form>
       </div>`;
-    document.body.appendChild(root);
-    document.body.classList.add("chat-open");
+    ($("#chats-body") || document.body).appendChild(root);
     chatVoiceTeardown();
     bindChatVoice();
     bindChatComposer();
@@ -1367,6 +1385,7 @@
       closeChatScreen();
       state.chat = null;
       const back = state.reportOpen;
+      activateView("reports");
       if (back && back.rid) openReport(back.sid, back.rid, back.title);
       else renderReportsView();
     });
@@ -1603,6 +1622,7 @@
   function startChatPolling() {
     const chat = state.chat;
     if (!chat) return;
+    if (chat.timer) clearInterval(chat.timer);
     chat.timer = setInterval(() => {
       if (!state.chat || state.chat !== chat) { clearInterval(chat.timer); return; }
       refreshMinis().catch(() => {});
@@ -2249,11 +2269,16 @@
       } else {
         wrap.classList.add("hidden");
       }
+      // Voice notes belong to the Directed brief only.
+      const briefBox = $("#brief-vn-box");
+      if (briefBox) briefBox.classList.toggle("hidden", state.mode !== "prompt");
+      if (state.mode !== "prompt" && briefVn.state !== "idle") briefVnReset();
       $("#ns-create-label").textContent =
         state.mode === "auto" ? "Start Autonomous Discovery"
           : state.mode === "ads" ? "Start Ads Research" : "Start Research";
     }));
 
+    bindBriefVoice();
     $("#ns-add-img").addEventListener("click", () => $("#ns-images").click());
     $("#ns-images").addEventListener("change", () => {
       for (const f of $("#ns-images").files) {
@@ -2287,7 +2312,9 @@
   async function createSession() {
     const btn = $("#ns-create");
     const prompt = $("#ns-prompt").value.trim();
-    if (state.mode === "prompt" && !prompt) { toast("Enter a research brief first"); return; }
+    if (state.mode === "prompt" && !prompt && briefVn.state === "idle") {
+      toast("Enter a research brief or record a voice note first"); return;
+    }
     if (state.mode === "keywords" && !prompt && !state.images.length) { toast("Add keywords or a reference image"); return; }
     const asin = state.mode === "ads" ? ($("#ns-asin").value || "").trim() : "";
     const minKeywords = state.mode === "ads" ? Number($("#ns-min-kw").value || 0) : 0;
@@ -2300,6 +2327,13 @@
     }
     btn.disabled = true;
     try {
+      // Directed briefs can carry a voice note, typed text, images, or all
+      // three. The server transcribes the voice note into the brief text.
+      let voice = null;
+      if (state.mode === "prompt") {
+        voice = await briefVoicePayload();
+        if (!prompt && !voice) { toast("Enter a research brief or record a voice note first"); return; }
+      }
       const { session } = await api("/api/sessions", {
         method: "POST",
         body: JSON.stringify({
@@ -2310,6 +2344,7 @@
           has_images: state.images.length > 0,
           asin,
           min_keywords: minKeywords,
+          ...(voice || {}),
         }),
       });
       for (const f of state.images) {
@@ -2325,6 +2360,7 @@
         }
       }
       state.images = []; renderImgThumbs();
+      briefVnReset();
       $("#ns-prompt").value = ""; $("#ns-objective").value = ""; $("#ns-marketplaces").value = "";
       if ($("#ns-asin")) $("#ns-asin").value = "";
       await refreshSessions();
@@ -3981,6 +4017,178 @@
   }
 
   // ---------- boot ----------
+  // ---------- voice note for the Directed research brief ----------
+  // Same recorder design as the chat voice note, but the clip attaches to the
+  // research brief and is sent with POST /api/sessions. The server turns it
+  // into the brief text so it can drive a Directed research run.
+  const briefVn = {
+    state: "idle", stream: null, rec: null, chunks: [], pcm: [],
+    startMs: 0, elapsedMs: 0, timer: null, heights: [],
+    waveform: [], wavBlob: null, previewUrl: null, audio: null,
+  };
+
+  function briefVnReleaseMic() {
+    if (briefVn.stream) { try { briefVn.stream.getTracks().forEach((t) => t.stop()); } catch (e) { /* ignore */ } }
+    briefVn.stream = null;
+  }
+
+  function briefVnPaint() {
+    const root = $("#brief-vn");
+    if (!root) return;
+    const st = briefVn.state;
+    if (st === "idle") { root.classList.add("hidden"); return; }
+    root.classList.remove("hidden");
+    const recording = st === "recording";
+    const playing = st === "playing";
+    const total = Math.max(0.1, (briefVn.pcm.length || 0) / VN_RATE);
+    const cur = playing && briefVn.audio ? Math.min(total, briefVn.audio.currentTime || 0) : 0;
+    const elapsed = recording ? (briefVn.elapsedMs + Date.now() - briefVn.startMs) / 1000 : total;
+    const set = (id, text) => { const el = $(id); if (el) el.textContent = text; };
+    set("#bvn-pill-t", recording ? "Recording" : playing ? "Playing" : "Voice note ready");
+    set("#bvn-sub", recording ? "Speak your research brief..." : playing ? "Playing your voice note" : "Will be sent with this research brief");
+    const ic = $("#bvn-ic");
+    if (ic) {
+      const key = recording ? "dot" : playing ? "bars" : "checkCircle";
+      if (ic.dataset.ic !== key) {
+        ic.dataset.ic = key;
+        ic.innerHTML = key === "dot" ? '<span class="vn-pill-dot"></span>' : (VN_ICON[key] || "");
+      }
+    }
+    const dot = $("#bvn-dot"); if (dot) dot.hidden = !recording;
+    const main = $("#bvn-main");
+    if (main) {
+      main.hidden = recording;
+      main.innerHTML = playing ? VN_ICON.pause : VN_ICON.play;
+      main.setAttribute("aria-label", playing ? "Pause voice note" : "Play voice note");
+    }
+    const stop = $("#bvn-stop"); if (stop) stop.hidden = !recording;
+    set("#bvn-time", recording ? fmtElapsed(elapsed) : playing ? `${fmtElapsed(cur)} / ${fmtElapsed(total)}` : fmtElapsed(total));
+    paintWave($("#bvn-wave"), recording ? briefVn.heights : briefVn.waveform, playing ? cur / total : 0);
+    set("#bvn-hints", recording ? "Stop recording · Discard" : playing ? "Pause playback · Discard" : "Play voice note · Discard");
+  }
+
+  function briefVnReset() {
+    if (briefVn.timer) { clearInterval(briefVn.timer); briefVn.timer = null; }
+    if (briefVn.rec && briefVn.rec.state !== "inactive") { try { briefVn.rec.stop(); } catch (e) { /* ignore */ } }
+    briefVn.rec = null;
+    briefVnReleaseMic();
+    if (briefVn.audio) { try { briefVn.audio.pause(); } catch (e) { /* ignore */ } briefVn.audio = null; }
+    if (briefVn.previewUrl) { URL.revokeObjectURL(briefVn.previewUrl); briefVn.previewUrl = null; }
+    briefVn.state = "idle"; briefVn.chunks = []; briefVn.pcm = [];
+    briefVn.startMs = 0; briefVn.elapsedMs = 0; briefVn.heights = [];
+    briefVn.waveform = []; briefVn.wavBlob = null;
+    briefVnPaint();
+  }
+
+  async function briefVnStart() {
+    if (briefVn.state === "recording") return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+      toast("Recording is not supported in this browser.");
+      return;
+    }
+    briefVnReset();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      briefVn.stream = stream;
+      const rec = new MediaRecorder(stream);
+      briefVn.rec = rec;
+      briefVn.chunks = [];
+      rec.ondataavailable = (e) => { if (e.data && e.data.size) briefVn.chunks.push(e.data); };
+      rec.start(250);
+      briefVn.state = "recording";
+      briefVn.startMs = Date.now();
+      briefVn.elapsedMs = 0;
+      briefVn.heights = VN_WAVE_BASE.slice();
+      briefVn.timer = setInterval(() => {
+        if (briefVn.state !== "recording") return;
+        briefVn.heights.push(0.25 + Math.random() * 0.55);
+        briefVn.heights.shift();
+        briefVnPaint();
+      }, 120);
+      briefVnPaint();
+    } catch (e) {
+      briefVnReset();
+      toast("Microphone not available: " + (e.message || e.name || "denied"));
+    }
+  }
+
+  async function briefVnStop() {
+    if (briefVn.state !== "recording") return;
+    if (briefVn.timer) { clearInterval(briefVn.timer); briefVn.timer = null; }
+    if (briefVn.startMs) { briefVn.elapsedMs += Date.now() - briefVn.startMs; briefVn.startMs = 0; }
+    const rec = briefVn.rec;
+    let blob = null;
+    if (rec && rec.state !== "inactive") {
+      blob = await new Promise((resolve) => {
+        rec.onstop = () => resolve(new Blob(briefVn.chunks, { type: rec.mimeType || "audio/webm" }));
+        try { rec.stop(); } catch (e) { resolve(null); }
+      });
+    }
+    briefVn.rec = null;
+    briefVn.chunks = [];
+    briefVnReleaseMic();
+    if (!blob || !blob.size) { briefVnReset(); toast("No audio was recorded."); return; }
+    try {
+      const pcm = await audioBlobToPcm(blob);
+      if (!pcm.length) { briefVnReset(); toast("No audio was recorded."); return; }
+      briefVn.pcm = pcm;
+      briefVn.waveform = waveformOf(pcm);
+      briefVn.wavBlob = encodeWavPcm(pcm, VN_RATE);
+      if (briefVn.previewUrl) URL.revokeObjectURL(briefVn.previewUrl);
+      briefVn.previewUrl = URL.createObjectURL(briefVn.wavBlob);
+      briefVn.state = "recorded";
+      briefVnPaint();
+    } catch (e) {
+      briefVnReset();
+      toast("Could not convert the recording: " + (e.message || "unknown error"));
+    }
+  }
+
+  function briefVnToggle() {
+    if (briefVn.state !== "recorded" && briefVn.state !== "playing") return;
+    if (!briefVn.audio) {
+      if (!briefVn.previewUrl) return;
+      const audio = new Audio(briefVn.previewUrl);
+      briefVn.audio = audio;
+      audio.onended = () => { briefVn.state = "recorded"; briefVnPaint(); };
+      audio.ontimeupdate = () => briefVnPaint();
+    }
+    if (briefVn.state === "playing") {
+      briefVn.audio.pause();
+      briefVn.state = "recorded";
+    } else {
+      briefVn.state = "playing";
+      briefVn.audio.play().catch(() => { briefVn.state = "recorded"; });
+    }
+    briefVnPaint();
+  }
+
+  async function briefVoicePayload() {
+    if (briefVn.state === "idle") return null;
+    if (briefVn.state === "recording") await briefVnStop();
+    if (briefVn.state === "idle" || !briefVn.wavBlob) return null;
+    const b64 = await b64FromBlob(briefVn.wavBlob);
+    return {
+      audio_base64: b64,
+      audio_format: "wav",
+      audio_duration_ms: Math.round((briefVn.pcm.length / VN_RATE) * 1000),
+      waveform: briefVn.waveform,
+    };
+  }
+
+  function bindBriefVoice() {
+    const mic = $("#brief-mic");
+    if (!mic) return;
+    mic.addEventListener("click", () => {
+      if (briefVn.state === "idle") void briefVnStart();
+      else { const ta = $("#ns-prompt"); if (ta) ta.focus(); }
+    });
+    const main = $("#bvn-main"); if (main) main.addEventListener("click", briefVnToggle);
+    const stop = $("#bvn-stop"); if (stop) stop.addEventListener("click", () => void briefVnStop());
+    const disc = $("#bvn-discard"); if (disc) disc.addEventListener("click", briefVnReset);
+    briefVnPaint();
+  }
+
   function bindTabbar() {
     $$("#tabbar button").forEach((b) => b.addEventListener("click", () => setView(b.dataset.view)));
     $("#lv-toggle").addEventListener("click", toggleLiveView);

@@ -12,7 +12,7 @@
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" type="image/png" href="/static/logo.png?v=1">
 <link rel="apple-touch-icon" href="/static/logo.png?v=1">
-<link rel="stylesheet" href="/static/styles.css?v=6">
+<link rel="stylesheet" href="/static/styles.css?v=7">
 </head>
 <body>
 <div id="app">
@@ -104,6 +104,38 @@
               <div class="field" id="f-prompt-wrap">
                 <label for="ns-prompt" id="ns-prompt-label">Research brief</label>
                 <textarea id="ns-prompt" rows="5" placeholder="e.g. Low-content journals for competitive swimmers recovering from injury…"></textarea>
+                <!-- Directed mode also takes a voice note: type, attach images,
+                     record, or use any combination of the three. -->
+                <div id="brief-vn-box">
+                  <div class="row brief-vn-row" id="brief-vn-row">
+                    <button type="button" class="chat-mic-btn brief-mic" id="brief-mic"
+                            aria-label="Record voice note for the research brief"
+                            title="Record voice note for the research brief">
+                      <svg viewBox="0 0 24 24" class="vn-icon-stroke"><rect x="9" y="2.8" width="6" height="11" rx="3"/><path d="M5.2 11.2a6.8 6.8 0 0 0 13.6 0M12 18v3.2"/></svg>
+                    </button>
+                    <span class="muted brief-vn-hint" id="brief-vn-hint">Optional: record a voice note for the brief. You can use text, images, a voice note, or all three.</span>
+                  </div>
+                  <div class="vn-rec hidden" id="brief-vn">
+                    <div class="vn-head">
+                      <div class="vn-pill"><span class="vn-pill-ic" id="bvn-ic"></span><span id="bvn-pill-t"></span></div>
+                      <button type="button" class="vn-discard" id="bvn-discard" aria-label="Discard voice note" title="Discard">✕</button>
+                      <div class="vn-sub" id="bvn-sub"></div>
+                    </div>
+                    <div class="vn-bubble">
+                      <div class="vn-bubble-top"><span class="vn-rec-dot" id="bvn-dot" hidden></span><span class="vn-time" id="bvn-time"></span></div>
+                      <div class="vn-controls">
+                        <button type="button" class="vn-circle" id="bvn-main" aria-label="Play voice note"></button>
+                        <div class="vn-wave" id="bvn-wave"></div>
+                        <div class="vn-right">
+                          <button type="button" class="vn-circle vn-send" id="bvn-stop" aria-label="Stop recording">
+                            <svg viewBox="0 0 24 24" class="vn-icon-fill"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
+                          </button>
+                        </div>
+                      </div>
+                      <div class="vn-hints" id="bvn-hints"></div>
+                    </div>
+                  </div>
+                </div>
               </div>
               <div class="field">
                 <label for="ns-objective">Optimization objective <span class="muted">(optional)</span></label>
@@ -282,6 +314,11 @@
         <div id="reports-body"></div>
       </div>
 
+      <!-- ========== CHATS ========== -->
+      <div id="v-chats" class="view">
+        <div id="chats-body"></div>
+      </div>
+
       <!-- ========== SETTINGS ========== -->
       <div id="v-settings" class="view">
         <div class="hero" style="padding-bottom:12px">
@@ -425,6 +462,10 @@
         <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/></svg>
         Reports
       </button>
+      <button data-view="chats">
+        <svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        Chats
+      </button>
       <button data-view="settings">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         Settings
@@ -473,6 +514,6 @@
     <button class="btn small" data-key="Control+a">Select all</button>
   </div>
 </div>
-<script src="/static/app.js?v=6"></script>
+<script src="/static/app.js?v=7"></script>
 </body>
 </html>

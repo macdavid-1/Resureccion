@@ -1,6 +1,7 @@
 """Research session routes — the primary owner-facing API."""
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -36,6 +37,13 @@ class CreateSessionRequest(BaseModel):
     # creation, so it must declare intent up front or the store rejects a
     # blank 'keywords' brief before the uploads land.
     has_images: bool = False
+    # Directed briefs also accept a voice note (base64 WAV/MP3). The server
+    # transcribes it into the brief text before the session is created, so a
+    # voice-only Directed brief is valid.
+    audio_base64: str = ""
+    audio_format: str = "wav"
+    audio_duration_ms: int = 0
+    waveform: list[float] = Field(default_factory=list)
     # Amazon Ads Manager (mode 'ads'): the book under study and the minimum
     # number of independently verified keywords.
     asin: str = Field(default="", description="Amazon book ASIN (mode 'ads')")
@@ -63,14 +71,88 @@ async def list_sessions(request: Request, include_terminal: bool = True) -> dict
     return {"sessions": out}
 
 
+BRIEF_TRANSCRIBE_SYSTEM = (
+    "You transcribe the owner's spoken research brief for an Amazon KDP market "
+    "research run. Return only the transcribed words, as clear plain text. Keep "
+    "every concrete detail: niche, audience, marketplaces, price points, goals "
+    "and constraints. Do not answer the brief, do not add ideas and do not "
+    "translate unless the owner asked. If a word is unclear, write your best "
+    "accurate reading."
+)
+
+
+async def _transcribe_brief(st: Any, audio: bytes, fmt: str) -> str:
+    """Hear a Directed-mode voice note and return its words as the brief text."""
+    model = getattr(st, "chat_model", None)
+    owned = None
+    if model is None:
+        from app.model_client import ModelClient
+
+        # No events/thoughts store: there is no session yet, and the caller
+        # must not write rows for a session id that does not exist.
+        owned = ModelClient(st.config, None)
+        model = owned
+    try:
+        reply = await model.call(
+            "",
+            system=BRIEF_TRANSCRIBE_SYSTEM,
+            user="Transcribe this voice note into a research brief.",
+            max_tokens=1200,
+            temperature=0.0,
+            text_mode=True,
+            audio_data=audio,
+            audio_format=fmt,
+            reasoning_effort="low",
+            label="Transcribing the directed research voice note",
+        )
+        return str(getattr(reply, "raw", "") or "").strip()
+    finally:
+        if owned is not None:
+            try:
+                await owned.aclose()
+            except Exception:
+                pass
+
+
 @router.post("")
 async def create_session(body: CreateSessionRequest, request: Request) -> dict:
     identity = _auth(request)
     st = request.app.state
+    prompt = body.prompt
+    audio: bytes | None = None
+    fmt = "wav"
+    transcript = ""
+    if (body.audio_base64 or "").strip():
+        if body.mode != "prompt":
+            raise HTTPException(
+                status_code=400,
+                detail="a voice note is only supported for a Directed research brief",
+            )
+        from app.routes.misc import decode_voice_note
+
+        audio, fmt = decode_voice_note(body.audio_base64, body.audio_format)
+    if audio is not None:
+        try:
+            transcript = await _transcribe_brief(st, audio, fmt)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    "the voice note could not be transcribed: "
+                    f"{type(exc).__name__}: {exc}"
+                ),
+            ) from exc
+        if not transcript:
+            raise HTTPException(
+                status_code=422,
+                detail="the voice note was not understood — try again or type the brief",
+            )
+        typed = prompt.strip()
+        prompt = f"{typed}\n\nVoice note transcript:\n{transcript}" if typed else transcript
     try:
         s = st.sessions.create(
             mode=body.mode,
-            prompt=body.prompt,
+            prompt=prompt,
             objective=body.objective,
             marketplaces=body.marketplaces,
             has_images=body.has_images,
@@ -80,6 +162,36 @@ async def create_session(body: CreateSessionRequest, request: Request) -> dict:
         )
         st.agent.initialize(s.id)
         st.browser.ensure(s.id)
+        if audio is not None:
+            # Keep the original clip with the run, and note the transcript in
+            # the run's own event log.
+            ext = "mp3" if fmt == "mp3" else "wav"
+            artifact_id = ""
+            try:
+                art = st.artifacts.save_bytes(
+                    s.id,
+                    kind="recording",
+                    filename=f"brief-voice-{uuid.uuid4().hex}.{ext}",
+                    data=audio,
+                    meta={"source": "directed_brief_voice_note"},
+                )
+                artifact_id = art.id
+            except Exception:
+                artifact_id = ""
+            try:
+                st.events.append(
+                    s.id,
+                    level="info",
+                    actor="owner",
+                    action="directed_brief_voice_note",
+                    detail={
+                        "transcript_chars": len(transcript),
+                        "duration_ms": max(0, int(body.audio_duration_ms or 0)),
+                        "artifact_id": artifact_id,
+                    },
+                )
+            except Exception:
+                pass  # the run exists; bookkeeping must not fail the request
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     data = s.to_dict()

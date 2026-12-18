@@ -415,6 +415,21 @@ re-encoded to bounded JPEG, stored as session artifacts, shown above the
 owner's bubble, and sent to the model as vision parts on the same analyst
 call. Replay uses `GET /api/chats/{chat_id}/images/{message_id}/{index}`.
 
+**Chats tab.** The analyst chat is a normal tab in the bottom bar
+(**Chats**), not an overlay. The top bar and tab bar stay visible, and the
+report's **Ask the analyst** button opens the conversation on that tab.
+The composer has no inner box: typing stays inside the single neon pill.
+The voice-note design uses the app blue (`#1207DA` / `#3d2bff`), not violet.
+
+**Voice notes for Directed research.** The Directed brief takes typed text,
+reference images and/or a voice note. Tap the brief's mic to record a clip;
+**Start Research** sends it with `POST /api/sessions` (`audio_base64`,
+`audio_format`, `audio_duration_ms`, `waveform`). The server transcribes the
+clip with the model into the brief text (typed text is kept before the
+transcript) and stores the clip as a session recording artifact. A voice-only
+Directed brief is valid. Seeded, Autonomous and Amazon Ads modes do not take
+voice notes.
+
 ### Mini sessions (`app/mini_session.py`)
 
 Some questions cannot be answered from a finished record: a price that may

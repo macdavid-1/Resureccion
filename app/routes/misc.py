@@ -61,13 +61,13 @@ class ChatRequest(BaseModel):
     images: list[str] = []
 
 
-def _voice_from_body(body: ChatRequest) -> tuple[bytes | None, str]:
-    """Decode an optional voice note attached to a chat turn.
+def decode_voice_note(audio_base64: str, audio_format: str = "wav") -> tuple[bytes | None, str]:
+    """Decode an optional voice note (chat turns and Directed briefs).
 
     Returns (audio bytes or None, normalized format). Raises 400/413 on bad input,
     so a malformed clip never reaches the model.
     """
-    raw = (body.audio_base64 or "").strip()
+    raw = (audio_base64 or "").strip()
     if not raw:
         return None, "wav"
     if raw.startswith("data:") and "," in raw:
@@ -83,12 +83,17 @@ def _voice_from_body(body: ChatRequest) -> tuple[bytes | None, str]:
             status_code=413,
             detail="voice note is too large (20 MB max) — send a shorter note",
         )
-    fmt = (body.audio_format or "wav").strip().lower()
+    fmt = (audio_format or "wav").strip().lower()
     if fmt not in VOICE_FORMATS:
         raise HTTPException(status_code=400, detail="voice note format must be wav or mp3")
     if fmt == "wav" and data[:4] != b"RIFF":
         raise HTTPException(status_code=400, detail="voice note is not a WAV file")
     return data, fmt
+
+
+def _voice_from_body(body: ChatRequest) -> tuple[bytes | None, str]:
+    """Decode an optional voice note attached to a chat turn."""
+    return decode_voice_note(body.audio_base64, body.audio_format)
 
 
 def _images_from_body(body: ChatRequest) -> list[bytes]:
