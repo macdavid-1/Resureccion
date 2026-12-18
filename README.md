@@ -387,7 +387,10 @@ and survives restarts. Answers are grounded exactly like the report: `[ev:ID]`
 citations resolve to real evidence pages (unknown ids are dropped and reported,
 never linked), and a question the research cannot answer is answered as a gap,
 not a guess. In the dashboard the panel sits under the report — owner messages
-on the right, the analyst's on the left. Every answer carries a collapsible
+on the right, the analyst's on the left in a gold bubble with rendered
+markdown. Every answer is short and picks one of four lengths: 35–60, 100–150,
+200–250 or 300–400 words, whichever fits the question; a few words over is
+fine and an answer is never cut off. Every answer carries a collapsible
 **Reasoning** row: tap it to read that call's chain of thought, fetched from
 the same owner-only thought store the session workspace uses (`GET
 /api/sessions/{id}/thoughts/{thought_id}`), and answers think at
@@ -421,7 +424,8 @@ gates: the methodology is supplied as reference the model may read and ignore.
 - **The owner can steer it while it runs.** A message typed into the
   conversation is delivered to the running mini session (a durable owner-inbox
   step the model reads on its next step) and answered in the same thread when
-  it finishes, as an analyst message tagged with its mini-session id.
+  it finishes, as an analyst message tagged with its mini-session id. That
+  answer follows the same four length ranges as a normal chat answer.
 - **It can be monitored like a full run.** The conversation shows a live
   monitor for the running (or last watched) session: status, the step log as it
   grows (each action with its measured summary or failure), the **Live browser**
