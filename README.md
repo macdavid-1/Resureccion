@@ -387,7 +387,7 @@ and survives restarts. Answers are grounded exactly like the report: `[ev:ID]`
 citations resolve to real evidence pages (unknown ids are dropped and reported,
 never linked), and a question the research cannot answer is answered as a gap,
 not a guess. In the dashboard the panel sits under the report — owner messages
-on the right, the analyst's on the left in a gold bubble with rendered
+on the right, the analyst's on the left in the same blue bubble with rendered
 markdown. Every answer is short and picks one of four lengths: 35–60, 100–150,
 200–250 or 300–400 words, whichever fits the question; a few words over is
 fine and an answer is never cut off. Every answer carries a collapsible
