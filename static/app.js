@@ -125,6 +125,7 @@
   // The analyst chat lives in its own tab (Chats). It is not an overlay: the
   // normal top bar and tab bar stay visible around it.
   function closeChatScreen() {
+    try { closeReplyMenu(); replySpeechStop(); } catch (e) { /* early boot */ }
     const el = $("#chat-screen");
     if (el) el.remove();
     const host = $("#chats-body");
@@ -1948,6 +1949,7 @@
     const log = $("#chat-log");
     const chat = state.chat;
     if (!log || !chat) return;
+    try { closeReplyMenu(); } catch (e) { /* menu not built yet */ }
     log.innerHTML = "";
     if (!chat.messages.length) {
       log.innerHTML = `<div class="chat-empty">Ask anything about this research — the books, the numbers, the buyers, what to do next. It remembers the conversation.</div>`;
@@ -1986,6 +1988,12 @@
           bubble.innerHTML = esc(text).replace(/\n/g, "<br>");
         }
         stack.appendChild(bubble);
+        // Long-press (or right-click) an analyst reply for Copy / Listen /
+        // Download transcript.
+        if (ai && m.id) {
+          bubble.classList.add("ai-reply");
+          bindReplyPress(bubble, m);
+        }
       }
       // The answer that decided to go and look: a marker, not a card.
       if (meta.mini_session && meta.mini_session.id) {
@@ -2005,6 +2013,234 @@
     }
     renderMiniStrip();
     scrollChat(log);
+  }
+
+  // ---------- long-press menu on an analyst reply ----------
+  // Copy the whole reply, Listen to it (spoken by DeepInfra's
+  // XiaomiMiMo/MiMo-V2.5-tts-voicedesign; the server stores the MP3 after the
+  // first generation and replays it), or Download transcript for that MP3.
+  const replyMenu = { el: null, key: "", cleanup: null };
+  const replySpeech = { audio: null, url: "", key: "", busy: "", notify: null };
+
+  function replySpeechKey(chat, msg) { return `${chat.chatId}:${msg.id}`; }
+  function replySpeechUrl(chatId, id) {
+    return `/api/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(id)}/speech`;
+  }
+
+  function replySpeechState(key) {
+    if (replySpeech.busy === key) return "generating";
+    if (replySpeech.key === key) return "playing";
+    return "idle";
+  }
+
+  function replySpeechNotify(key) {
+    const fn = replySpeech.notify;
+    if (fn) { try { fn(key, replySpeechState(key)); } catch (e) { /* ignore */ } }
+  }
+
+  function replySpeechStop() {
+    const p = replySpeech;
+    const prevKey = p.key;
+    if (p.audio) { try { p.audio.onended = null; p.audio.onerror = null; p.audio.pause(); } catch (e) { /* ignore */ } }
+    if (p.url) { try { URL.revokeObjectURL(p.url); } catch (e) { /* ignore */ } }
+    p.audio = null; p.url = ""; p.key = "";
+    if (prevKey) replySpeechNotify(prevKey);
+  }
+
+  async function replySpeechListen(chat, msg, notify) {
+    const key = replySpeechKey(chat, msg);
+    replySpeech.notify = notify;
+    if (replySpeech.key === key) { replySpeechStop(); return; }
+    if (replySpeech.busy === key) return;
+    replySpeechStop();
+    replySpeech.busy = key;
+    replySpeechNotify(key);
+    try {
+      // POST generates on the first tap, then returns the stored MP3.
+      await api(replySpeechUrl(chat.chatId, msg.id), { method: "POST" });
+      const res = await fetch(replySpeechUrl(chat.chatId, msg.id), { headers: authHeaders() });
+      if (!res.ok) {
+        let detail = res.statusText;
+        try { detail = (await res.json()).detail ?? detail; } catch {}
+        throw new Error(detail || "could not load the audio");
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      replySpeech.busy = "";
+      const audio = new Audio(url);
+      replySpeech.audio = audio; replySpeech.url = url; replySpeech.key = key;
+      audio.onended = () => { if (replySpeech.audio === audio) replySpeechStop(); };
+      audio.onerror = () => {
+        if (replySpeech.audio === audio) replySpeechStop();
+        toast("Could not play the voice audio");
+      };
+      replySpeechNotify(key);
+      try {
+        await audio.play();
+      } catch (err) {
+        toast("Could not play the audio: " + (err.message || "playback blocked"));
+        if (replySpeech.audio === audio) replySpeechStop();
+      }
+    } catch (e) {
+      replySpeech.busy = "";
+      replySpeechNotify(key);
+      toast(e.message || "Could not generate the audio");
+    }
+  }
+
+  async function replySpeechDownload(chat, msg) {
+    await api(replySpeechUrl(chat.chatId, msg.id), { method: "POST" });
+    const res = await fetch(`/api/chats/${encodeURIComponent(chat.chatId)}/messages/${encodeURIComponent(msg.id)}/speech?download=1`, { headers: authHeaders() });
+    if (!res.ok) {
+      let detail = res.statusText;
+      try { detail = (await res.json()).detail ?? detail; } catch {}
+      throw new Error(detail || "could not download the audio");
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `analyst-reply-${msg.id}.mp3`;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => { try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ } }, 30000);
+  }
+
+  function closeReplyMenu() {
+    const el = replyMenu.el;
+    if (!el) return;
+    if (replyMenu.cleanup) { try { replyMenu.cleanup(); } catch (e) { /* ignore */ } }
+    replyMenu.cleanup = null;
+    try { el.remove(); } catch (e) { /* ignore */ }
+    replyMenu.el = null;
+    replyMenu.key = "";
+    replySpeech.notify = null;
+  }
+
+  function openReplyMenu(msg, bubble, x, y) {
+    const chat = state.chat;
+    if (!chat || !msg || !msg.id) return;
+    const key = replySpeechKey(chat, msg);
+    // Already open for this reply (e.g. Android fires contextmenu right after
+    // the long-press timer): keep it open instead of toggling it shut.
+    if (replyMenu.el && replyMenu.key === key) return;
+    closeReplyMenu();
+    const el = document.createElement("div");
+    el.className = "reply-menu";
+    el.setAttribute("role", "menu");
+    el.setAttribute("aria-label", "Reply actions");
+    el.innerHTML = `
+      <button type="button" role="menuitem" data-act="copy">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+        <span class="reply-menu-label">Copy</span>
+      </button>
+      <button type="button" role="menuitem" data-act="listen">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>
+        <span class="reply-menu-label">Listen</span>
+      </button>
+      <button type="button" role="menuitem" data-act="download">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M4 21h16"/></svg>
+        <span class="reply-menu-label">Download transcript</span>
+      </button>`;
+    document.body.appendChild(el);
+    // Near the press point, kept inside the screen.
+    const pad = 8;
+    const r = el.getBoundingClientRect();
+    const left = Math.max(pad, Math.min(x - r.width / 2, window.innerWidth - r.width - pad));
+    let top = y - r.height - 14;
+    if (top < pad) top = Math.min(window.innerHeight - r.height - pad, y + 14);
+    el.style.left = `${Math.round(left)}px`;
+    el.style.top = `${Math.round(Math.max(pad, top))}px`;
+    replyMenu.el = el;
+    replyMenu.key = key;
+
+    const listenBtn = el.querySelector('[data-act="listen"]');
+    const listenLabel = listenBtn.querySelector(".reply-menu-label");
+    const dlBtn = el.querySelector('[data-act="download"]');
+    const dlLabel = dlBtn.querySelector(".reply-menu-label");
+    const paintListen = (k, st) => {
+      if (!el.isConnected || k !== key) return;
+      listenBtn.disabled = st === "generating";
+      listenLabel.textContent = st === "generating" ? "Generating…" : st === "playing" ? "Playing — tap to stop" : "Listen";
+      listenBtn.classList.toggle("on", st === "playing");
+    };
+    paintListen(key, replySpeechState(key));
+    el.querySelector('[data-act="copy"]').addEventListener("click", () => {
+      const text = String(bubble.innerText || "").trim();
+      copyText(text, "Reply");
+      closeReplyMenu();
+    });
+    listenBtn.addEventListener("click", () => { void replySpeechListen(chat, msg, paintListen); });
+    dlBtn.addEventListener("click", async () => {
+      if (dlBtn.disabled) return;
+      dlBtn.disabled = true;
+      dlLabel.textContent = "Preparing…";
+      try {
+        await replySpeechDownload(chat, msg);
+        if (el.isConnected) { dlLabel.textContent = "Downloaded"; toast("Voice download started"); }
+      } catch (e) {
+        if (el.isConnected) { dlBtn.disabled = false; dlLabel.textContent = "Download transcript"; }
+        toast(e.message || "Could not download the audio");
+      }
+    });
+
+    // Dismiss on outside tap, Escape or scroll. The press that opened the menu
+    // must not close it, so the outside guard arms on a short delay.
+    let armed = false;
+    const outside = (ev) => {
+      if (!armed) return;
+      if (el.contains(ev.target)) return;
+      closeReplyMenu();
+    };
+    const onKey = (ev) => { if (ev.key === "Escape") closeReplyMenu(); };
+    const onScroll = () => { if (armed) closeReplyMenu(); };
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("touchstart", outside, true);
+    document.addEventListener("keydown", onKey, true);
+    document.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onScroll);
+    replyMenu.cleanup = () => {
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("touchstart", outside, true);
+      document.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onScroll);
+    };
+    setTimeout(() => { armed = true; }, 80);
+  }
+
+  function bindReplyPress(bubble, msg) {
+    let timer = null, sx = 0, sy = 0, suppressClick = false;
+    const clear = () => { if (timer) { clearTimeout(timer); timer = null; } };
+    bubble.addEventListener("touchstart", (ev) => {
+      if (ev.touches.length !== 1) return;
+      suppressClick = false;
+      const t = ev.touches[0];
+      sx = t.clientX; sy = t.clientY;
+      clear();
+      timer = setTimeout(() => {
+        timer = null;
+        suppressClick = true;
+        try { if (navigator.vibrate) navigator.vibrate(12); } catch (e) { /* ignore */ }
+        openReplyMenu(msg, bubble, sx, sy);
+      }, 500);
+    }, { passive: true });
+    bubble.addEventListener("touchmove", (ev) => {
+      if (!timer) return;
+      const t = ev.touches[0];
+      if (Math.abs(t.clientX - sx) > 10 || Math.abs(t.clientY - sy) > 10) clear();
+    }, { passive: true });
+    bubble.addEventListener("touchend", clear);
+    bubble.addEventListener("touchcancel", clear);
+    bubble.addEventListener("click", (ev) => {
+      if (suppressClick) { suppressClick = false; ev.preventDefault(); ev.stopPropagation(); }
+    }, true);
+    bubble.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      openReplyMenu(msg, bubble, ev.clientX, ev.clientY);
+    });
   }
 
   // ---------- follow-up run (continues the WHOLE previous session) ----------

@@ -583,6 +583,37 @@ table.rt tr:last-child td { border-bottom: none; }
 }
 .chat-thinking .chat-bubble { color: var(--text-3); display: flex; align-items: center; gap: 8px; }
 
+/* Long-press (or right-click) an analyst reply: Copy / Listen / Download
+   transcript. The popup lives on <body> so no scroller clips it. */
+.chat-ai .chat-bubble.ai-reply {
+  -webkit-user-select: none; user-select: none;
+  -webkit-touch-callout: none; cursor: pointer;
+}
+.reply-menu {
+  position: fixed; z-index: 400; min-width: 190px;
+  max-width: min(260px, calc(100vw - 16px));
+  display: flex; flex-direction: column; gap: 2px; padding: 5px;
+  background: linear-gradient(180deg, #0c0e20 0%, #06070f 100%);
+  border: 1.5px solid rgba(79, 92, 255, 0.75); border-radius: 16px;
+  box-shadow: 0 0 0 1px rgba(18, 7, 218, 0.3), 0 10px 30px rgba(0, 0, 0, 0.65),
+    0 0 18px rgba(61, 43, 255, 0.35);
+  animation: replyMenuIn 110ms ease-out;
+}
+@keyframes replyMenuIn { from { opacity: 0; transform: scale(0.96); } to { opacity: 1; transform: scale(1); } }
+.reply-menu button {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 10px 11px; border: none; border-radius: 11px; background: transparent;
+  color: var(--text); font: inherit; font-size: 0.84rem; text-align: left;
+  cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+}
+.reply-menu button svg {
+  width: 17px; height: 17px; flex: none; fill: none; stroke: currentColor;
+  stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+}
+.reply-menu button:hover, .reply-menu button:active { background: rgba(61, 43, 255, 0.24); }
+.reply-menu button.on { color: #cfd4ff; }
+.reply-menu button:disabled { opacity: 0.55; cursor: default; }
+
 /* the answer that sent the analyst off to measure something */
 .chat-stack { display: flex; flex-direction: column; gap: 6px; max-width: min(78ch, 88%); }
 .chat-stack .chat-bubble { max-width: 100%; }

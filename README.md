@@ -421,6 +421,20 @@ report's **Ask the analyst** button opens the conversation on that tab.
 The composer has no inner box: typing stays inside the single neon pill.
 The voice-note design uses the app blue (`#1207DA` / `#3d2bff`), not violet.
 
+**Copy, listen or download a reply.** Long-press an analyst reply (or
+right-click it on desktop) to get three actions: **Copy** copies the whole
+reply text; **Listen** speaks the reply and plays it as soon as it is ready;
+**Download transcript** saves that spoken version as an MP3. Audio comes from
+DeepInfra's `XiaomiMiMo/MiMo-V2.5-tts-voicedesign` (free: $0.00 per 1M
+characters) with one fixed voice description sent verbatim on every call
+(`app/speech.py`). Long replies are split into chunks within the model's
+1,000-character limit, joined and encoded with libmp3lame at the requested
+155 kbps CBR target (MP3 has no 155 kbps frame step, so LAME uses the nearest
+valid step, 160 kbps). The first Listen or Download generates the MP3 once
+(`POST /api/chats/{chat_id}/messages/{message_id}/speech`), stores it as a
+session recording artifact, and later taps replay the stored file
+(`GET .../speech`, `?download=1` for the attachment).
+
 **Voice notes for Directed research.** The Directed brief takes typed text,
 reference images and/or a voice note. Tap the brief's mic to record a clip;
 **Start Research** sends it with `POST /api/sessions` (`audio_base64`,

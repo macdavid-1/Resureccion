@@ -331,6 +331,33 @@ class ChatStore:
             conn.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (iso_now(), chat_id))
         return self._row(row)
 
+    def set_message_meta(
+        self, chat_id: str, message_id: int, patch: dict[str, Any]
+    ) -> ChatMessage | None:
+        """Merge keys into one message's meta (e.g. generated reply speech)."""
+        with self.db.tx() as conn:
+            row = conn.execute(
+                "SELECT id, meta FROM report_chat_messages WHERE id = ? AND chat_id = ?",
+                (int(message_id), chat_id),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                meta = json.loads(row["meta"] or "{}")
+            except Exception:
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            meta.update(patch or {})
+            conn.execute(
+                "UPDATE report_chat_messages SET meta = ? WHERE id = ? AND chat_id = ?",
+                (json.dumps(meta), int(message_id), chat_id),
+            )
+            fresh = conn.execute(
+                "SELECT * FROM report_chat_messages WHERE id = ?", (int(message_id),)
+            ).fetchone()
+        return self._row(fresh) if fresh else None
+
     # ------------------------------------------- legacy report-thread API
     # A report's conversation IS a chat whose id is the report id. Keeping the
     # old signatures means the report endpoints and mini sessions did not have

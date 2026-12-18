@@ -374,6 +374,8 @@ class Config:
         # may take before it is stopped and reported (the question is saved),
         # and how much room the answer gets.
         self.chat_timeout_seconds = max(30, _int_env("CHAT_TIMEOUT_SECONDS", 240))
+        # Spoken replies (MiMo-V2.5-TTS-VoiceDesign): total budget per chunk call.
+        self.speech_timeout_seconds = max(30, _int_env("SPEECH_TIMEOUT_SECONDS", 180))
         self.chat_max_tokens = max(500, _int_env("CHAT_MAX_TOKENS", 4_000))
         # Mini sessions: focused live work approved from a report conversation.
         # Not bound by the methodology. How many may run in one conversation is

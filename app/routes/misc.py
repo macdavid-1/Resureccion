@@ -1159,6 +1159,147 @@ async def get_chat_image(
     return FileResponse(path, media_type="image/jpeg")
 
 
+# One lock per reply so a double tap cannot start two speech generations.
+_speech_locks: dict[str, asyncio.Lock] = {}
+
+
+def _analyst_message_or_404(st: Any, chat: Any, message_id: int) -> Any:
+    """One analyst reply inside this chat (only replies can be read aloud)."""
+    from app.report_chat import ChatStore
+
+    rows = ChatStore(st.db).list_chat(chat.id)
+    msg = next((m for m in rows if m.id == message_id), None)
+    if msg is None:
+        raise HTTPException(status_code=404, detail="message not found")
+    if msg.role != "analyst":
+        raise HTTPException(
+            status_code=400, detail="only the analyst's replies can be read aloud"
+        )
+    return msg
+
+
+def _reply_speech_existing(st: Any, chat: Any, msg: Any) -> tuple[dict[str, Any], Any] | None:
+    """The stored spoken version of a reply, if it was generated already."""
+    meta = msg.meta if isinstance(getattr(msg, "meta", None), dict) else {}
+    speech = meta.get("speech") if isinstance(meta.get("speech"), dict) else {}
+    artifact_id = str(speech.get("artifact_id") or "")
+    if not artifact_id:
+        return None
+    art = st.artifacts.get(chat.session_id, artifact_id)
+    if art is None:
+        return None
+    from pathlib import Path
+
+    if not Path(art.path).is_file():
+        return None
+    return speech, art
+
+
+@router.post("/chats/{chat_id}/messages/{message_id}/speech")
+async def generate_chat_reply_speech(
+    chat_id: str, message_id: int, request: Request
+) -> dict:
+    """Speak one analyst reply (or reuse its stored MP3).
+
+    Listen and Download transcript both call this. The reply's markdown is
+    spoken with DeepInfra's XiaomiMiMo/MiMo-V2.5-tts-voicedesign using the
+    fixed narrator description, encoded as MP3 and stored as a session
+    recording artifact. The artifact id goes into the message meta, so a
+    second Listen or Download replays the same file instead of calling the
+    model again.
+    """
+    _auth(request)
+    st = _st(request)
+    chat = _chat_or_404(request, chat_id)
+    msg = _analyst_message_or_404(st, chat, message_id)
+    url = f"/api/chats/{chat.id}/messages/{message_id}/speech"
+    existing = _reply_speech_existing(st, chat, msg)
+    if existing is not None:
+        speech, _art = existing
+        return {"speech": {**speech, "url": url}, "cached": True}
+    lock = _speech_locks.setdefault(f"{chat.id}:{message_id}", asyncio.Lock())
+    async with lock:
+        # A second tap may have finished while this one waited on the lock.
+        from app.report_chat import ChatStore
+
+        fresh_chat = _chat_or_404(request, chat_id)
+        fresh_msg = _analyst_message_or_404(st, fresh_chat, message_id)
+        existing = _reply_speech_existing(st, fresh_chat, fresh_msg)
+        if existing is not None:
+            speech, _art = existing
+            return {"speech": {**speech, "url": url}, "cached": True}
+        api_key = str(getattr(st.config, "model_api_key", "") or "").strip()
+        if not api_key:
+            raise HTTPException(
+                status_code=503,
+                detail="MODEL_API_KEY is not set — voice playback needs the DeepInfra key.",
+            )
+        from app.speech import SpeechError, synthesize_reply_speech
+
+        timeout = float(getattr(st.config, "speech_timeout_seconds", 180) or 180)
+        try:
+            mp3 = await synthesize_reply_speech(
+                fresh_msg.text, api_key=api_key, timeout=timeout
+            )
+        except SpeechError as exc:
+            raise HTTPException(
+                status_code=502, detail=str(exc) or "speech generation failed"
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - surfaced to the owner
+            raise HTTPException(
+                status_code=502,
+                detail=f"speech generation failed: {type(exc).__name__}: {exc}",
+            ) from exc
+        artifact = st.artifacts.save_bytes(
+            fresh_chat.session_id,
+            kind="recording",
+            filename=f"reply-{message_id}-{uuid.uuid4().hex[:8]}.mp3",
+            data=mp3,
+            meta={
+                "chat_id": fresh_chat.id,
+                "message_id": int(message_id),
+                "source": "chat_reply_speech",
+                "bitrate": "155k",
+            },
+        )
+        speech = {
+            "artifact_id": artifact.id,
+            "format": "mp3",
+            "bitrate": "155k",
+            "size_bytes": len(mp3),
+        }
+        ChatStore(st.db).set_message_meta(
+            fresh_chat.id, message_id, {"speech": speech}
+        )
+        st.events.append(
+            fresh_chat.session_id, level="info", actor="system",
+            action="chat_reply_speech_generated",
+            detail={"chat_id": fresh_chat.id, "message_id": int(message_id),
+                    "bytes": len(mp3)},
+        )
+        return {"speech": {**speech, "url": url}, "cached": False}
+
+
+@router.get("/chats/{chat_id}/messages/{message_id}/speech")
+async def get_chat_reply_speech(
+    chat_id: str, message_id: int, request: Request, download: bool = False
+) -> FileResponse:
+    """Stream the generated MP3 of one reply (attachment when download=1)."""
+    _auth(request)
+    st = _st(request)
+    chat = _chat_or_404(request, chat_id)
+    msg = _analyst_message_or_404(st, chat, message_id)
+    found = _reply_speech_existing(st, chat, msg)
+    if found is None:
+        raise HTTPException(status_code=404, detail="speech not generated yet")
+    from pathlib import Path
+
+    _speech, art = found
+    path = Path(art.path)
+    filename = f"analyst-reply-{message_id}.mp3" if download else None
+    return FileResponse(path, media_type="audio/mpeg", filename=filename)
+
+
 @router.post("/chats/{chat_id}")
 async def ask_chat(chat_id: str, body: ChatTurnRequest, request: Request) -> dict:
     """Ask the analyst in this conversation, continuing its thread."""
