@@ -396,15 +396,17 @@ the same owner-only thought store the session workspace uses (`GET
 /api/sessions/{id}/thoughts/{thought_id}`), and answers think at
 `CHAT_REASONING_EFFORT` (default `low`).
 
-### Tests tab — voice notes (`app/routes/tests.py`)
-
-An owner-only **Tests** tab sits in the bottom bar. Record a voice note (or
-pick an audio file), play it back, optionally add an instruction, and send it
-to the primary model. The browser converts the clip to 16 kHz mono WAV and
-posts it to `POST /api/tests/audio`; the backend sends it as an
-`input_audio` content part to MiMo-V2.6-Flash and returns its markdown answer
-with the model name, elapsed time and token counts. Nothing is stored in a
-research session. This is an experiment surface only.
+**Voice notes.** In a chat the owner can send a voice note instead of typing,
+type instead, or send both together. Tap the mic button to record (the bubble
+shows **Recording** with a timer and live waveform), pause to get **Paused**
+(listen to the recording, continue, or send), and send from the recorder or the
+form's Send button. The browser converts the clip to 16 kHz mono WAV and posts
+it with the chat turn; the backend stores it as a session recording artifact
+and sends it to the model as an `input_audio` content part, so MiMo-V2.6-Flash
+answers it like a typed message. Sent notes stay in the thread as **Sent**
+bubbles (double check) and replay with **Playing** controls: play/pause,
+progress bar (tap to seek) and playback speed (1x / 1.5x / 2x). Replay uses
+`GET /api/chats/{chat_id}/voice/{message_id}`.
 
 ### Mini sessions (`app/mini_session.py`)
 

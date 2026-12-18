@@ -277,43 +277,6 @@
         <div id="reports-body"></div>
       </div>
 
-      <!-- ========== TESTS ========== -->
-      <div id="v-tests" class="view owner-only">
-        <div class="hero" style="padding-bottom:12px">
-          <div class="kicker">Experiments</div>
-          <h1>Tests</h1>
-        </div>
-        <div class="panel">
-          <div class="panel-h"><h2>Voice note to MiMo</h2></div>
-          <div class="section">
-            <p class="muted" style="font-size:0.8rem;margin:0 0 10px">
-              Record a voice note and send it to the model. Check how well it hears and understands your voice.
-            </p>
-            <div class="vt-row">
-              <button type="button" id="vt-record" class="btn small primary">● Record</button>
-              <button type="button" id="vt-stop" class="btn small danger hidden">■ Stop</button>
-              <button type="button" id="vt-pick" class="btn small ghost">Choose audio file</button>
-              <span class="muted mono" id="vt-timer">0:00</span>
-            </div>
-            <input type="file" id="vt-file" accept="audio/*" class="hidden">
-            <audio id="vt-audio" controls preload="metadata" class="vt-audio hidden"></audio>
-            <div class="muted" id="vt-status" style="font-size:0.76rem;margin-top:8px"></div>
-            <div class="field" style="margin-top:10px">
-              <label for="vt-prompt">Instruction for the model <span class="muted">(optional)</span></label>
-              <textarea id="vt-prompt" rows="2" placeholder="e.g. Transcribe this and do what I ask. Leave empty for the default test."></textarea>
-            </div>
-            <button type="button" id="vt-send" class="btn primary" disabled>Send to MiMo</button>
-          </div>
-        </div>
-        <div class="panel hidden" id="vt-result-panel">
-          <div class="panel-h">
-            <h2>MiMo's answer</h2>
-            <span class="muted mono" id="vt-meta" style="font-size:0.72rem"></span>
-          </div>
-          <div class="section vt-answer" id="vt-answer"></div>
-        </div>
-      </div>
-
       <!-- ========== SETTINGS ========== -->
       <div id="v-settings" class="view">
         <div class="hero" style="padding-bottom:12px">
@@ -456,10 +419,6 @@
       <button data-view="reports">
         <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/></svg>
         Reports
-      </button>
-      <button data-view="tests" class="owner-only">
-        <svg viewBox="0 0 24 24"><path d="M9 3h6M10 3v6l-5 9a2 2 0 0 0 1.8 3h10.4A2 2 0 0 0 19 18l-5-9V3"/><path d="M7.5 15h9"/></svg>
-        Tests
       </button>
       <button data-view="settings">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>

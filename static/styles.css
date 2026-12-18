@@ -952,18 +952,99 @@ textarea:focus-visible, select:focus-visible, summary:focus-visible {
    The backend refuses them too (role guard); this only keeps the UI honest. */
 body[data-role="user"] .owner-only { display: none !important; }
 
-/* ---------- Tests tab: voice note to the model ---------- */
-.vt-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.vt-audio { display: block; width: 100%; margin-top: 10px; }
-.vt-answer { font-size: 0.86rem; line-height: 1.6; overflow-wrap: anywhere; }
-.vt-answer p { margin: 0 0 8px; }
-.vt-answer p:last-child { margin-bottom: 0; }
-.vt-answer ul, .vt-answer ol { margin: 0 0 8px; padding-left: 20px; }
-.vt-answer li { margin: 3px 0; }
-.vt-answer h1, .vt-answer h2, .vt-answer h3, .vt-answer h4 {
-  font-size: 0.88rem; margin: 6px 0 6px; text-transform: none; letter-spacing: 0;
+/* ---------- chat voice notes (recording, paused, sent, playing) ---------- */
+.chat-mic-btn {
+  flex: 0 0 auto; width: 46px; height: 46px; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: linear-gradient(145deg, #3b2a8f, #1a1045);
+  border: 1.5px solid #8b5cf6; color: #fff; cursor: pointer; padding: 0;
+  box-shadow: 0 0 14px rgba(109, 77, 255, .45), inset 0 1px 0 rgba(255,255,255,.18);
+  -webkit-tap-highlight-color: transparent;
 }
-#vt-status.error-text { color: var(--danger); }
+.chat-mic-btn svg { width: 22px; height: 22px; }
+.chat-mic-btn:active { transform: translateY(1px); }
+.vn-icon-fill { fill: currentColor; }
+.vn-icon-stroke { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.vn-wrap { display: flex; flex-direction: column; align-items: center; width: 100%; max-width: 420px; gap: 6px; }
+.vn-msg { width: 100%; }
+.vn-head { position: relative; display: flex; flex-direction: column; align-items: center; gap: 4px; width: 100%; }
+.vn-pill {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 8px 22px; border-radius: 999px; min-height: 38px;
+  background: linear-gradient(180deg, #1d114e 0%, #0d0726 100%);
+  border: 1.5px solid #5b3df5; color: #fff;
+  font-size: 0.98rem; font-weight: 700; letter-spacing: 0.01em;
+  box-shadow: 0 0 18px rgba(91, 61, 245, .5), inset 0 1px 0 rgba(255,255,255,.14);
+  text-shadow: 0 0 10px rgba(167, 139, 250, .55);
+}
+.vn-pill-ic { display: inline-flex; align-items: center; justify-content: center; color: #c4b5fd; }
+.vn-pill-ic svg { width: 17px; height: 17px; }
+.vn-pill-dot { width: 10px; height: 10px; border-radius: 50%; background: #ff3b30; box-shadow: 0 0 10px rgba(255,59,48,.9); display: inline-block; }
+.vn-sub { font-size: 0.72rem; color: #b9a8ff; letter-spacing: 0.01em; }
+.vn-discard {
+  position: absolute; top: 0; right: 0; width: 26px; height: 26px;
+  border-radius: 50%; border: 1px solid rgba(139,92,246,.5);
+  background: rgba(13,7,38,.85); color: #b9a8ff; font-size: 0.72rem;
+  cursor: pointer; line-height: 1;
+}
+.vn-bubble {
+  position: relative; width: 100%; padding: 12px 12px 10px;
+  border-radius: 22px 22px 8px 22px;
+  background: radial-gradient(120% 140% at 0% 0%, #2a1a6e 0%, #150c44 42%, #0b0624 100%);
+  border: 1.5px solid #7c5cff;
+  box-shadow: 0 0 0 1px rgba(124,92,255,.22), 0 0 26px rgba(98,58,255,.42), inset 0 1px 0 rgba(255,255,255,.14);
+}
+.vn-bubble-top {
+  display: flex; align-items: center; justify-content: flex-end; gap: 7px;
+  min-height: 18px; margin-bottom: 2px; padding-right: 4px;
+}
+.vn-rec-dot { width: 10px; height: 10px; border-radius: 50%; background: #ff3b30; box-shadow: 0 0 10px rgba(255,59,48,.9); }
+.vn-time { font-family: var(--mono); font-size: 0.82rem; color: #fff; letter-spacing: 0.02em; }
+.vn-controls { display: flex; align-items: center; gap: 10px; }
+.vn-circle {
+  flex: 0 0 auto; width: 48px; height: 48px; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: radial-gradient(circle at 35% 28%, #2c1f78 0%, #10093a 70%);
+  border: 2px solid #8b5cf6; color: #fff; cursor: pointer; padding: 0;
+  box-shadow: 0 0 14px rgba(139,92,246,.55), inset 0 1px 0 rgba(255,255,255,.16);
+  -webkit-tap-highlight-color: transparent;
+}
+.vn-circle svg { width: 20px; height: 20px; }
+.vn-circle:active { transform: scale(0.96); }
+.vn-send {
+  background: radial-gradient(circle at 35% 28%, #a78bfa 0%, #5b3df5 55%, #4338ca 100%);
+  border-color: #c4b5fd;
+  box-shadow: 0 0 18px rgba(124,92,255,.8), inset 0 1px 0 rgba(255,255,255,.25);
+}
+.vn-wave { flex: 1 1 auto; display: flex; align-items: center; justify-content: center; gap: 2.5px; height: 36px; min-width: 0; overflow: hidden; }
+.vn-wave i {
+  display: block; width: 3px; border-radius: 2px; min-height: 5px;
+  background: linear-gradient(180deg, #d8ccff 0%, #8b5cf6 55%, #4c1d95 100%);
+  opacity: .5; transition: height 90ms linear, opacity 90ms linear;
+}
+.vn-wave i.on { opacity: 1; box-shadow: 0 0 6px rgba(167,139,250,.55); }
+.vn-right { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; }
+.vn-speed {
+  min-width: 40px; height: 34px; padding: 0 8px; border-radius: 999px;
+  border: 1.5px solid #8b5cf6; background: rgba(16,9,58,.85); color: #fff;
+  font-family: var(--mono); font-size: 0.74rem; cursor: pointer;
+  box-shadow: 0 0 10px rgba(139,92,246,.4);
+}
+.vn-check { display: inline-flex; align-items: center; justify-content: center; color: #c4b5fd; padding: 0 4px; }
+.vn-check svg { width: 26px; height: 26px; }
+.vn-progress { position: relative; height: 6px; margin: 10px 4px 2px; border-radius: 999px; background: rgba(255,255,255,.14); cursor: pointer; }
+.vn-progress i { position: absolute; left: 0; top: 0; bottom: 0; width: 0; border-radius: 999px; background: linear-gradient(90deg, #a78bfa, #6d4dff); }
+.vn-progress i::after {
+  content: ""; position: absolute; right: -6px; top: 50%; width: 12px; height: 12px;
+  border-radius: 50%; background: #fff; transform: translateY(-50%);
+  box-shadow: 0 0 10px rgba(255,255,255,.7);
+}
+.vn-hints { margin-top: 8px; text-align: center; font-size: 0.62rem; line-height: 1.4; color: #b9a8ff; letter-spacing: 0.01em; }
+.vn-rec {
+  padding: 10px 14px 0; display: flex; flex-direction: column; align-items: center;
+  border-top: 1px solid var(--line);
+}
+.vn-pending { opacity: .8; font-style: italic; }
 
 /* ---------- owner monitoring of User 1 ---------- */
 .mon-range { flex-wrap: wrap; align-items: flex-end; gap: 8px; }

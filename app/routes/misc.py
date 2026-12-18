@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
+import uuid
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, UploadFile
@@ -41,8 +44,47 @@ class ReportRequest(BaseModel):
     body_markdown: str
 
 
+# A voice note is one chat clip: 20 MB of WAV is about 10 minutes of 16 kHz mono.
+MAX_VOICE_BYTES = 20 * 1024 * 1024
+VOICE_FORMATS = ("wav", "mp3")
+
+
 class ChatRequest(BaseModel):
-    message: str
+    message: str = ""
+    audio_base64: str = ""
+    audio_format: str = "wav"
+    audio_duration_ms: int = 0
+    waveform: list[float] = []
+
+
+def _voice_from_body(body: ChatRequest) -> tuple[bytes | None, str]:
+    """Decode an optional voice note attached to a chat turn.
+
+    Returns (audio bytes or None, normalized format). Raises 400/413 on bad input,
+    so a malformed clip never reaches the model.
+    """
+    raw = (body.audio_base64 or "").strip()
+    if not raw:
+        return None, "wav"
+    if raw.startswith("data:") and "," in raw:
+        raw = raw.split(",", 1)[1]
+    try:
+        data = base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="voice note is not valid base64") from exc
+    if not data:
+        raise HTTPException(status_code=400, detail="voice note is empty")
+    if len(data) > MAX_VOICE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="voice note is too large (20 MB max) — send a shorter note",
+        )
+    fmt = (body.audio_format or "wav").strip().lower()
+    if fmt not in VOICE_FORMATS:
+        raise HTTPException(status_code=400, detail="voice note format must be wav or mp3")
+    if fmt == "wav" and data[:4] != b"RIFF":
+        raise HTTPException(status_code=400, detail="voice note is not a WAV file")
+    return data, fmt
 
 
 def _auth(request: Request) -> None:
@@ -597,8 +639,8 @@ class NewChatRequest(BaseModel):
     title: str = ""
 
 
-class ChatTurnRequest(BaseModel):
-    message: str = ""
+class ChatTurnRequest(ChatRequest):
+    pass
 
 
 def _report_or_404(request: Request, session_id: str, report_id: str) -> Any:
@@ -633,8 +675,11 @@ async def ask_report_chat(
     _auth(request)
     st = _st(request)
     rep = _report_or_404(request, session_id, report_id)
+    audio, fmt = _voice_from_body(body)
     return await _chat_turn(
-        st, session_id, chat_id=report_id, report=rep, message=body.message or ""
+        st, session_id, chat_id=report_id, report=rep, message=body.message or "",
+        audio_data=audio, audio_format=fmt,
+        audio_duration_ms=body.audio_duration_ms, waveform=body.waveform,
     )
 
 
@@ -645,6 +690,10 @@ async def _chat_turn(
     chat_id: str,
     report: Any,
     message: str,
+    audio_data: bytes | None = None,
+    audio_format: str = "wav",
+    audio_duration_ms: int = 0,
+    waveform: list[float] | None = None,
 ) -> dict:
     """One owner turn in one conversation, and the analyst's answer.
 
@@ -654,12 +703,16 @@ async def _chat_turn(
     follow-ups keep their meaning. Answers are prose, grounded the same way the
     report is: citations resolve to real evidence or are dropped.
 
+    A voice note is a normal turn with audio attached: the owner may send a
+    note alone, type alone, or send both together. The clip is stored as a
+    session recording artifact so the bubble in the thread can replay it.
+
     `chat_id` is also the mini-session scope: a report's chat keeps the report
     id, so mini sessions started before chats existed are still found.
     """
     question = (message or "").strip()
-    if not question:
-        raise HTTPException(status_code=400, detail="message is required")
+    if not question and not audio_data:
+        raise HTTPException(status_code=400, detail="message or voice note is required")
     if len(question) > 8_000:
         raise HTTPException(status_code=400, detail="message is too long (8000 characters max)")
 
@@ -669,9 +722,10 @@ async def _chat_turn(
     chats.ensure(session_id, chat_id, report_id=getattr(report, "id", "") or "")
     # A mini session in this conversation is WORKING: a message typed into the
     # same thread goes to it, and its answer arrives when it is done. Nothing
-    # starts, stops or queues: it is delivered on its next step.
+    # starts, stops or queues: it is delivered on its next step. A voice note
+    # cannot be delivered as text, so it always gets a normal analyst turn.
     minis = getattr(st, "mini_sessions", None)
-    if minis is not None:
+    if minis is not None and question and not audio_data:
         delivered_to = minis.deliver_owner_message(chat_id, question)
         if delivered_to:
             chats.add_chat(session_id, chat_id, role="owner", text=question)
@@ -684,14 +738,47 @@ async def _chat_turn(
                 "messages": [m.to_dict() for m in chats.list_chat(chat_id)],
             }
     history = chats.list_chat(chat_id)
-    owner_msg = chats.add_chat(session_id, chat_id, role="owner", text=question)
+    owner_meta: dict[str, Any] = {}
+    if audio_data:
+        ext = "mp3" if audio_format == "mp3" else "wav"
+        artifact = st.artifacts.save_bytes(
+            session_id,
+            kind="recording",
+            filename=f"voice-{uuid.uuid4().hex}.{ext}",
+            data=audio_data,
+            meta={"chat_id": chat_id, "source": "chat_voice_note"},
+        )
+        owner_meta["voice"] = {
+            "artifact_id": artifact.id,
+            "format": ext,
+            "duration_ms": max(0, min(int(audio_duration_ms or 0), 3_600_000)),
+            "waveform": [
+                round(max(0.0, min(1.0, float(x))), 3)
+                for x in (waveform or [])[:64]
+            ],
+            "size_bytes": len(audio_data),
+        }
+    owner_msg = chats.add_chat(
+        session_id, chat_id, role="owner", text=question, meta=owner_meta or None,
+    )
     # An untitled conversation is named after the question that opened it.
-    chats.touch(chat_id, title=question)
+    chats.touch(chat_id, title=question or "Voice note")
     st.events.append(
         session_id, level="info", actor="owner", action="report_question_asked",
         detail={"report_id": getattr(report, "id", "") or chat_id,
-                "chat_id": chat_id, "chars": len(question)},
+                "chat_id": chat_id, "chars": len(question),
+                "voice": bool(audio_data)},
     )
+
+    model_question = question
+    if audio_data:
+        note = (
+            "(The owner also attached a voice note to this message. "
+            "Listen to it and answer what is said in it.)"
+        )
+        model_question = f"{question}\n\n{note}" if question else (
+            "I sent you a voice note. Listen to it and answer what I say."
+        )
 
     dossier = await run_in_threadpool(_chat_dossier, st, session_id, report)
     model = getattr(st, "chat_model", None)
@@ -709,9 +796,11 @@ async def _chat_turn(
                 session_id=session_id,
                 dossier=dossier,
                 history=history,
-                question=question,
+                question=model_question,
                 max_tokens=int(getattr(st.config, "chat_max_tokens", 4_000) or 4_000),
                 reasoning_effort=getattr(st.config, "chat_reasoning_effort", "low"),
+                audio_data=audio_data,
+                audio_format=audio_format,
             ),
             timeout=timeout,
         )
@@ -924,6 +1013,32 @@ async def get_chat(chat_id: str, request: Request, session_id: str | None = None
     return {"chat": payload}
 
 
+@router.get("/chats/{chat_id}/voice/{message_id}")
+async def get_chat_voice(chat_id: str, message_id: int, request: Request) -> FileResponse:
+    """Replay a voice note stored with one owner message in this chat."""
+    _auth(request)
+    st = _st(request)
+    chat = _chat_or_404(request, chat_id)
+    from app.report_chat import ChatStore
+
+    rows = ChatStore(st.db).list_chat(chat.id)
+    msg = next((m for m in rows if m.id == message_id), None)
+    voice = ((msg.meta or {}).get("voice") if msg is not None else None) or {}
+    artifact_id = str(voice.get("artifact_id") or "")
+    if not artifact_id:
+        raise HTTPException(status_code=404, detail="voice note not found")
+    art = st.artifacts.get(chat.session_id, artifact_id)
+    if art is None:
+        raise HTTPException(status_code=404, detail="voice note not found")
+    from pathlib import Path
+
+    path = Path(art.path)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="voice note file missing")
+    media = "audio/mpeg" if path.suffix.lower() == ".mp3" else "audio/wav"
+    return FileResponse(path, media_type=media)
+
+
 @router.post("/chats/{chat_id}")
 async def ask_chat(chat_id: str, body: ChatTurnRequest, request: Request) -> dict:
     """Ask the analyst in this conversation, continuing its thread."""
@@ -934,8 +1049,11 @@ async def ask_chat(chat_id: str, body: ChatTurnRequest, request: Request) -> dic
         rep = st.reports.get(chat.session_id, chat.report_id)
     else:
         rep = None
+    audio, fmt = _voice_from_body(body)
     out = await _chat_turn(
-        st, chat.session_id, chat_id=chat.id, report=rep, message=body.message or ""
+        st, chat.session_id, chat_id=chat.id, report=rep, message=body.message or "",
+        audio_data=audio, audio_format=fmt,
+        audio_duration_ms=body.audio_duration_ms, waveform=body.waveform,
     )
     fresh = _chat_or_404(request, chat_id)
     out["chat"] = _chat_payload(st, fresh, messages=False)

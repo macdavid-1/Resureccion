@@ -1323,12 +1323,37 @@
         </div>
         <div class="chat-log" id="chat-log"><div class="chat-empty">Ask anything about this research — the books, the numbers, the buyers, what to do next. It remembers the conversation.</div></div>
         <div class="chat-mini" id="chat-mini"></div>
+        <div class="vn-rec hidden" id="vn-rec" data-vn-key="rec">
+          <div class="vn-head">
+            <div class="vn-pill"><span class="vn-pill-ic" data-vn="pill-ic"></span><span data-vn="pill-t"></span></div>
+            <button type="button" class="vn-discard" id="vn-discard" aria-label="Discard voice note" title="Discard">✕</button>
+            <div class="vn-sub" data-vn="sub"></div>
+          </div>
+          <div class="vn-bubble">
+            <div class="vn-bubble-top"><span class="vn-rec-dot" data-vn="dot" hidden></span><span class="vn-time" data-vn="time"></span></div>
+            <div class="vn-controls">
+              <button type="button" class="vn-circle vn-main" data-vn="main" data-vn-act="main" aria-label="Pause recording"></button>
+              <div class="vn-wave" data-vn="wave"></div>
+              <div class="vn-right">
+                <button type="button" class="vn-circle vn-mic" data-vn="mic" data-vn-act="mic" aria-label="Continue recording" hidden><svg viewBox="0 0 24 24" class="vn-icon-stroke"><rect x="9" y="2.8" width="6" height="11" rx="3"/><path d="M5.2 11.2a6.8 6.8 0 0 0 13.6 0M12 18v3.2"/></svg></button>
+                <button type="button" class="vn-circle vn-send" data-vn="send" data-vn-act="send" aria-label="Send voice note" hidden><svg viewBox="0 0 24 24" class="vn-icon-fill"><path d="M3.3 11.3 20.4 3.9c.75-.33 1.5.42 1.17 1.17l-7.4 17.1c-.33.76-1.4.72-1.68-.07l-2.13-6.1-6.1-2.13c-.78-.28-.82-1.35-.07-1.68z"/></svg></button>
+                <button type="button" class="vn-speed" data-vn="speed" data-vn-act="speed" aria-label="Playback speed" hidden>1x</button>
+              </div>
+            </div>
+            <div class="vn-progress" data-vn="progress" data-vn-act="progress" hidden><i data-vn="prog"></i></div>
+            <div class="vn-hints" data-vn="hints"></div>
+          </div>
+        </div>
         <form class="chat-form" id="chat-form">
           <textarea id="chat-input" rows="2" maxlength="8000" placeholder="e.g. who exactly buys this, and what would make them choose a new book?"></textarea>
+          <button class="chat-mic-btn" id="chat-mic" type="button" aria-label="Record voice note" title="Record voice note"><svg viewBox="0 0 24 24" class="vn-icon-stroke"><rect x="9" y="2.8" width="6" height="11" rx="3"/><path d="M5.2 11.2a6.8 6.8 0 0 0 13.6 0M12 18v3.2"/></svg></button>
           <button class="btn small primary" id="chat-send" type="submit">Send</button>
         </form>
       </div>`;
+    chatVoiceTeardown();
+    bindChatVoice();
     $("#chat-back").addEventListener("click", () => {
+      chatVoiceTeardown();
       stopChatPolling();
       state.chat = null;
       const back = state.reportOpen;
@@ -1457,11 +1482,77 @@
   // every turn, so follow-ups keep their meaning and reopening a chat picks up
   // exactly where it stopped. Owner messages sit on the right, the analyst's
   // on the left, like any chat.
+  // One chat turn: typed text, a voice note, or both together. Every send path
+  // (the form's Send button and the voice recorder's send button) comes here.
+  async function sendChatTurn(text, voice) {
+    const chat = state.chat;
+    if (!chat) return false;
+    const input = $("#chat-input");
+    const send = $("#chat-send");
+    if (send.disabled) return false;
+    const msg = String(text || "").trim();
+    if (!msg && !voice) return false;
+    const optimistic = {
+      role: "owner", text: msg, created_at: new Date().toISOString(),
+      meta: voice ? { voice: { pending: true, duration_ms: voice.ms, waveform: voice.waveform } } : {},
+    };
+    chat.messages.push(optimistic);
+    renderChat();
+    if (input) input.value = "";
+    send.disabled = true;
+    send.textContent = miniRunning() ? "Sending…" : "Thinking…";
+    const body = { message: msg };
+    if (voice) {
+      body.audio_base64 = voice.b64;
+      body.audio_format = "wav";
+      body.audio_duration_ms = voice.ms;
+      body.waveform = voice.waveform;
+    }
+    try {
+      const data = await api(`/api/chats/${chat.chatId}`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      if (Array.isArray(data.messages)) chat.messages = data.messages;
+      // The first question names an untitled conversation; the header and
+      // the history list both follow that name.
+      if (data.chat) {
+        chat.title = data.chat.title || chat.title;
+        chat.sid = data.chat.session_id || chat.sid;
+        chat.sessionName = data.chat.session_name || chat.sessionName;
+        chat.rid = data.chat.report_id || chat.rid;
+        const titleEl = $("#chat-title");
+        if (titleEl) titleEl.textContent = chat.title || "Ask the analyst";
+        const subEl = $("#chat-sub");
+        if (subEl && chat.sessionName) subEl.textContent = `run: ${chat.sessionName}`;
+      }
+      // The analyst decided to go and look (or the message went to the
+      // running session): open its monitor straight away.
+      if (data.mini_session) chat.watchId = data.mini_session.id;
+      if (data.delivered_to_mini_session) chat.watchId = data.delivered_to_mini_session;
+      await refreshMinis();
+      renderChat();
+      await loadMiniDetail();
+      return true;
+    } catch (e) {
+      // The server may have saved the owner's message before the model failed.
+      try { await refreshChat(); } catch (err) { /* keep the optimistic thread */ }
+      renderChat();
+      appendChatError(e.message);
+      return false;
+    } finally {
+      send.disabled = false;
+      send.textContent = "Send";
+      if (input) input.focus();
+    }
+  }
+
   async function loadChat(chatId, opts = {}) {
     const log = $("#chat-log");
     const form = $("#chat-form");
     if (!log || !form || !chatId) return;
     form.classList.remove("hidden");
+    chatVoiceTeardown();
     stopChatPolling();
     state.chat = {
       chatId, sid: opts.sid || "", rid: "", title: opts.reportTitle || "",
@@ -1478,46 +1569,15 @@
       if (!chat) return;
       const input = $("#chat-input");
       const send = $("#chat-send");
-      const text = String(input.value || "").trim();
-      if (!text || send.disabled) return;
-      chat.messages.push({ role: "owner", text, created_at: new Date().toISOString() });
-      renderChat();
-      input.value = "";
-      send.disabled = true;
-      send.textContent = miniRunning() ? "Sending…" : "Thinking…";
-      try {
-        const data = await api(`/api/chats/${chat.chatId}`, {
-          method: "POST",
-          body: JSON.stringify({ message: text }),
-        });
-        if (Array.isArray(data.messages)) chat.messages = data.messages;
-        // The first question names an untitled conversation; the header and
-        // the history list both follow that name.
-        if (data.chat) {
-          chat.title = data.chat.title || chat.title;
-          chat.sid = data.chat.session_id || chat.sid;
-          chat.sessionName = data.chat.session_name || chat.sessionName;
-          chat.rid = data.chat.report_id || chat.rid;
-          const titleEl = $("#chat-title");
-          if (titleEl) titleEl.textContent = chat.title || "Ask the analyst";
-          const subEl = $("#chat-sub");
-          if (subEl && chat.sessionName) subEl.textContent = `run: ${chat.sessionName}`;
-        }
-        // The analyst decided to go and look (or the message went to the
-        // running session): open its monitor straight away.
-        if (data.mini_session) chat.watchId = data.mini_session.id;
-        if (data.delivered_to_mini_session) chat.watchId = data.delivered_to_mini_session;
-        await refreshMinis();
-        renderChat();
-        await loadMiniDetail();
-      } catch (e) {
-        renderChat();
-        appendChatError(e.message);
-      } finally {
-        send.disabled = false;
-        send.textContent = "Send";
-        input.focus();
+      if (send.disabled) return;
+      if (vn.state !== "idle") {
+        // A voice note is recording or paused: send it, with any typed text, together.
+        await vnSend();
+        return;
       }
+      const text = String(input.value || "").trim();
+      if (!text) return;
+      await sendChatTurn(text, null);
     };
     startChatPolling();
   }
@@ -1865,19 +1925,34 @@
     }
     for (const m of chat.messages) {
       const ai = m.role !== "owner";
+      const meta = m.meta || {};
+      const voice = !ai && meta.voice ? meta.voice : null;
       const row = document.createElement("div");
       row.className = `chat-row ${ai ? "chat-ai" : "chat-owner"}`;
       const stack = document.createElement("div");
       stack.className = "chat-stack";
-      const bubble = document.createElement("div");
-      bubble.className = "chat-bubble";
-      if (ai) {
-        bubble.innerHTML = mdToHtml(String(m.text || ""));
-      } else {
-        bubble.innerHTML = esc(String(m.text || "")).replace(/\n/g, "<br>");
+      if (voice) {
+        if (voice.pending) {
+          const pending = document.createElement("div");
+          pending.className = "chat-bubble vn-pending";
+          const secs = voice.duration_ms ? ` · ${fmtElapsed(voice.duration_ms / 1000)}` : "";
+          pending.textContent = `Voice note · sending…${secs}`;
+          stack.appendChild(pending);
+        } else {
+          stack.appendChild(buildVoiceWrap(m));
+        }
       }
-      stack.appendChild(bubble);
-      const meta = m.meta || {};
+      const text = String(m.text || "");
+      if (!voice || text) {
+        const bubble = document.createElement("div");
+        bubble.className = "chat-bubble";
+        if (ai) {
+          bubble.innerHTML = mdToHtml(text);
+        } else {
+          bubble.innerHTML = esc(text).replace(/\n/g, "<br>");
+        }
+        stack.appendChild(bubble);
+      }
       // The answer that decided to go and look: a marker, not a card.
       if (meta.mini_session && meta.mini_session.id) {
         stack.appendChild(miniStartedRow(meta.mini_session));
@@ -3075,26 +3150,179 @@
     });
   }
 
-  // ---------- Tests tab: voice note to the model ----------
-  // One clip at a time: record (or pick a file), convert it to 16 kHz mono WAV
-  // in the browser, play it back, then send it to /api/tests/audio.
-  const vt = { wav: null, url: null, recorder: null, stream: null, chunks: [], timer: null, started: 0, sending: false, bound: false };
+  // ---------- chat voice notes (record, pause, send, replay) ----------
+  // The owner can record a voice note instead of typing, type instead, or send
+  // both together. The browser records, converts to 16 kHz mono WAV (PCM16),
+  // and sends it with the chat turn; the server stores it so the bubble in the
+  // thread can replay it later. The UI follows the four states: Recording,
+  // Paused, Sent and Playing.
+  const VN_RATE = 16000;
+  const VN_BARS = 22;
+  const VN_WAVE_BASE = [
+    0.28, 0.42, 0.36, 0.62, 0.5, 0.78, 0.58, 0.95, 0.68, 0.82, 0.5,
+    0.9, 0.72, 0.55, 0.84, 0.6, 0.38, 0.66, 0.44, 0.32, 0.4, 0.26,
+  ];
+  const VN_ICON = {
+    play: '<svg viewBox="0 0 24 24" class="vn-icon-fill"><path d="M8 5.2v13.6L19.4 12z"/></svg>',
+    pause: '<svg viewBox="0 0 24 24" class="vn-icon-fill"><rect x="6.5" y="5" width="3.8" height="14" rx="1.6"/><rect x="13.7" y="5" width="3.8" height="14" rx="1.6"/></svg>',
+    mic: '<svg viewBox="0 0 24 24" class="vn-icon-stroke"><rect x="9" y="2.8" width="6" height="11" rx="3"/><path d="M5.2 11.2a6.8 6.8 0 0 0 13.6 0M12 18v3.2"/></svg>',
+    send: '<svg viewBox="0 0 24 24" class="vn-icon-fill"><path d="M3.3 11.3 20.4 3.9c.75-.33 1.5.42 1.17 1.17l-7.4 17.1c-.33.76-1.4.72-1.68-.07l-2.13-6.1-6.1-2.13c-.78-.28-.82-1.35-.07-1.68z"/></svg>',
+    bars: '<svg viewBox="0 0 24 24" class="vn-icon-fill"><rect x="3.5" y="9" width="2.6" height="8" rx="1.3"/><rect x="8" y="5.5" width="2.6" height="14" rx="1.3"/><rect x="12.5" y="3" width="2.6" height="18" rx="1.3"/><rect x="17" y="7" width="2.6" height="11" rx="1.3"/></svg>',
+    checkCircle: '<svg viewBox="0 0 24 24" class="vn-icon-stroke"><circle cx="12" cy="12" r="8.6"/><path d="m8.2 12.4 2.7 2.7 4.9-5.4"/></svg>',
+    check: '<svg viewBox="0 0 24 24" class="vn-icon-stroke"><path d="M2.6 12.6 6.8 16.8 12.3 10"/><path d="M10.6 14.8 14 18.2 21 9.6"/></svg>',
+  };
 
-  function vtStatus(msg, isErr) {
-    const el = $("#vt-status");
+  function vnSetIcon(el, name) {
     if (!el) return;
-    el.textContent = msg || "";
-    el.classList.toggle("error-text", !!isErr);
+    if (el.dataset.ic === name) return;
+    el.dataset.ic = name;
+    el.innerHTML = VN_ICON[name] || "";
   }
 
-  function vtStopTimer() {
-    if (vt.timer) { clearInterval(vt.timer); vt.timer = null; }
+  // One playback at a time across the whole chat screen. key is "rec" for the
+  // recorder preview or "msg-<id>" for a sent voice note.
+  const vp = { key: null, audio: null, url: null, raf: 0, rate: 1, onEnd: null, loading: false, t: 0 };
+  const vnUrls = new Map();
+
+  function vpStop() {
+    if (vp.raf) { cancelAnimationFrame(vp.raf); vp.raf = 0; }
+    if (vp.audio) { try { vp.audio.pause(); } catch (e) { /* already stopped */ } }
   }
 
-  // Encode one rendered mono AudioBuffer as 16-bit PCM WAV.
-  function encodeWav(buf) {
-    const n = buf.length, sr = buf.sampleRate;
-    const data = buf.getChannelData(0);
+  function vpReset() {
+    vpStop();
+    if (vp.audio) { try { vp.audio.src = ""; } catch (e) { /* ignore */ } }
+    vp.key = null; vp.audio = null; vp.url = null; vp.rate = 1;
+    vp.onEnd = null; vp.loading = false; vp.t = 0;
+  }
+
+  function vpStartLoop() {
+    if (vp.raf) cancelAnimationFrame(vp.raf);
+    const tick = () => {
+      if (!vp.audio || vp.audio.paused) { vp.raf = 0; return; }
+      vp.t = vp.audio.currentTime || 0;
+      paintVoice();
+      vp.raf = requestAnimationFrame(tick);
+    };
+    vp.raf = requestAnimationFrame(tick);
+  }
+
+  async function vpPlay(key, getSrc, onEnd) {
+    vpReset();
+    vp.key = key; vp.onEnd = onEnd || null; vp.loading = true; vp.rate = 1;
+    paintVoice();
+    let url;
+    try {
+      url = await getSrc();
+    } catch (e) {
+      if (vp.key === key) {
+        vpReset();
+        paintVoice();
+        toast("Voice note could not be loaded: " + (e.message || "unknown error"));
+      }
+      return;
+    }
+    if (vp.key !== key) return;
+    const audio = new Audio(url);
+    vp.audio = audio; vp.url = url; vp.loading = false;
+    audio.playbackRate = vp.rate;
+    audio.onended = () => {
+      vp.t = audio.duration || 0;
+      if (vp.raf) { cancelAnimationFrame(vp.raf); vp.raf = 0; }
+      if (vp.onEnd) vp.onEnd();
+      paintVoice();
+    };
+    audio.ontimeupdate = () => { vp.t = audio.currentTime || 0; };
+    try {
+      await audio.play();
+    } catch (e) {
+      if (vp.key === key) { vpReset(); paintVoice(); }
+      return;
+    }
+    if (vp.key === key) { vpStartLoop(); paintVoice(); }
+  }
+
+  async function vnMessageUrl(chatId, msgId) {
+    const key = `${chatId}:${msgId}`;
+    if (vnUrls.has(key)) return vnUrls.get(key);
+    const res = await fetch(`/api/chats/${encodeURIComponent(chatId)}/voice/${msgId}`, { headers: authHeaders() });
+    if (!res.ok) {
+      let detail = res.statusText;
+      try { detail = (await res.json()).detail ?? detail; } catch (e) { /* keep status text */ }
+      throw new Error(detail || "voice note could not be loaded");
+    }
+    const url = URL.createObjectURL(await res.blob());
+    vnUrls.set(key, url);
+    return url;
+  }
+
+  function vnToggleMsgPlay(msg, chat) {
+    const key = `msg-${msg.id}`;
+    if (vp.key === key && vp.loading) { vpReset(); paintVoice(); return; }
+    if (vp.key === key && vp.audio) {
+      if (vp.audio.paused) {
+        if (vp.audio.ended || vp.audio.currentTime >= (vp.audio.duration || 0) - 0.05) vp.audio.currentTime = 0;
+        vp.audio.play().catch(() => {});
+        vpStartLoop();
+      } else {
+        vp.audio.pause();
+      }
+      paintVoice();
+      return;
+    }
+    void vpPlay(key, () => vnMessageUrl(chat.chatId, msg.id), () => paintVoice());
+  }
+
+  function vnCycleSpeed(key) {
+    if (vp.key !== key || !vp.audio) return;
+    vp.rate = vp.rate === 1 ? 1.5 : vp.rate === 1.5 ? 2 : 1;
+    vp.audio.playbackRate = vp.rate;
+    paintVoice();
+  }
+
+  function vnSeek(ev, el, key, durSec) {
+    if (vp.key !== key || !vp.audio) return;
+    const rect = el.getBoundingClientRect();
+    if (!rect.width) return;
+    const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    const dur = vp.audio.duration || durSec || 0;
+    if (dur > 0) vp.audio.currentTime = frac * dur;
+    paintVoice();
+  }
+
+  // Browser audio (webm/opus/mp4 or picked file) to mono PCM at 16 kHz.
+  async function audioBlobToPcm(blob) {
+    const arr = await blob.arrayBuffer();
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) throw new Error("audio decoding is not supported in this browser");
+    const ctx = new AC();
+    let decoded;
+    try { decoded = await ctx.decodeAudioData(arr); }
+    finally { try { await ctx.close(); } catch (e) { /* ignore */ } }
+    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (!OAC) throw new Error("audio rendering is not supported in this browser");
+    const frames = Math.max(1, Math.ceil((decoded.duration || 0.05) * VN_RATE));
+    const off = new OAC(1, frames, VN_RATE);
+    const src = off.createBufferSource();
+    src.buffer = decoded;
+    src.connect(off.destination);
+    src.start(0);
+    const rendered = await off.startRendering();
+    return rendered.getChannelData(0).slice(0);
+  }
+
+  function concatPcm(chunks) {
+    const list = (chunks || []).filter((c) => c && c.length);
+    let total = 0;
+    for (const c of list) total += c.length;
+    const out = new Float32Array(total);
+    let at = 0;
+    for (const c of list) { out.set(c, at); at += c.length; }
+    return out;
+  }
+
+  function encodeWavPcm(samples, sr) {
+    const n = samples.length;
     const out = new ArrayBuffer(44 + n * 2);
     const dv = new DataView(out);
     const ws = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
@@ -3104,151 +3332,475 @@
     ws(36, "data"); dv.setUint32(40, n * 2, true);
     let o = 44;
     for (let i = 0; i < n; i++) {
-      const s = Math.max(-1, Math.min(1, data[i] || 0));
+      const s = Math.max(-1, Math.min(1, samples[i] || 0));
       dv.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true);
       o += 2;
     }
     return new Blob([out], { type: "audio/wav" });
   }
 
-  // Any browser-decodable audio (webm/ogg/mp4 recording or picked file) to WAV.
-  async function audioBlobToWav(blob) {
-    const arr = await blob.arrayBuffer();
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) throw new Error("audio decoding is not supported in this browser");
-    const ctx = new AC();
-    let decoded;
-    try { decoded = await ctx.decodeAudioData(arr); }
-    finally { try { await ctx.close(); } catch {} }
-    const targetRate = 16000;
-    const frames = Math.max(1, Math.ceil((decoded.duration || 0.1) * targetRate));
-    const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-    if (!OAC) throw new Error("audio rendering is not supported in this browser");
-    const off = new OAC(1, frames, targetRate);
-    const src = off.createBufferSource();
-    src.buffer = decoded;
-    src.connect(off.destination);
-    src.start(0);
-    const rendered = await off.startRendering();
-    return encodeWav(rendered);
+  function waveformOf(samples) {
+    const out = new Array(VN_BARS).fill(0.14);
+    if (!samples || !samples.length) return out;
+    const size = Math.max(1, Math.floor(samples.length / VN_BARS));
+    let max = 0;
+    for (let i = 0; i < VN_BARS; i++) {
+      let peak = 0;
+      const start = i * size;
+      const end = Math.min(samples.length, start + size);
+      for (let j = start; j < end; j++) {
+        const a = Math.abs(samples[j] || 0);
+        if (a > peak) peak = a;
+      }
+      out[i] = peak;
+      if (peak > max) max = peak;
+    }
+    const floor = max > 0.001 ? Math.max(max, 0.25) : 1;
+    return out.map((v) => Math.max(0.14, Math.min(1, v / floor)));
   }
 
-  function vtUseClip(wavBlob, label) {
-    vtStopTimer();
-    if (vt.url) URL.revokeObjectURL(vt.url);
-    vt.wav = wavBlob;
-    vt.url = URL.createObjectURL(wavBlob);
-    const a = $("#vt-audio");
-    a.src = vt.url;
-    a.classList.remove("hidden");
-    a.load();
-    const secs = Math.max(0.1, (wavBlob.size - 44) / 32000);
-    $("#vt-timer").textContent = fmtElapsed(secs);
-    $("#vt-send").disabled = false;
-    vtStatus(`${label} ready · ${fmtElapsed(secs)} · ${Math.max(1, Math.round(wavBlob.size / 1024))} KB. Play it to check, then send it to MiMo.`);
+  function b64FromBlob(blob) {
+    return new Promise((res, rej) => {
+      const r = new FileReader();
+      r.onload = () => { const s = String(r.result || ""); res(s.slice(s.indexOf(",") + 1)); };
+      r.onerror = () => rej(new Error("could not read the recording"));
+      r.readAsDataURL(blob);
+    });
   }
 
-  async function vtStart() {
+  function paintWave(waveEl, heights, progress) {
+    if (!waveEl) return;
+    const list = (heights && heights.length) ? heights : VN_WAVE_BASE;
+    if (waveEl.children.length !== list.length) {
+      waveEl.innerHTML = list.map(() => "<i></i>").join("");
+    }
+    for (let i = 0; i < list.length; i++) {
+      const bar = waveEl.children[i];
+      const h = Math.max(5, Math.round(5 + Math.max(0, Math.min(1, list[i])) * 27));
+      if (bar.dataset.h !== String(h)) { bar.dataset.h = String(h); bar.style.height = `${h}px`; }
+      const on = progress > 0 && (i + 0.5) / list.length <= progress;
+      if (bar.classList.contains("on") !== on) bar.classList.toggle("on", on);
+    }
+  }
+
+  // ---------- recorder state ----------
+  const vn = {
+    state: "idle", stream: null, rec: null, chunks: [], segDone: null, segStart: 0,
+    pcm: [], elapsedMs: 0, timer: null, audioCtx: null, analyser: null,
+    heights: [], waveformCache: null, previewUrl: null, previewSec: 0, sending: false,
+  };
+
+  function vnStopTimer() {
+    if (vn.timer) { clearInterval(vn.timer); vn.timer = null; }
+  }
+
+  function vnElapsed() {
+    return vn.elapsedMs + (vn.state === "recording" && vn.segStart ? Date.now() - vn.segStart : 0);
+  }
+
+  function vnReleaseMic() {
+    if (vn.stream) { try { vn.stream.getTracks().forEach((t) => t.stop()); } catch (e) { /* ignore */ } }
+    vn.stream = null;
+    vn.analyser = null;
+    if (vn.audioCtx) { try { vn.audioCtx.close(); } catch (e) { /* ignore */ } }
+    vn.audioCtx = null;
+  }
+
+  function vnReset() {
+    vnStopTimer();
+    if (vn.rec && vn.rec.state !== "inactive") { try { vn.rec.stop(); } catch (e) { /* ignore */ } }
+    vn.rec = null;
+    vnReleaseMic();
+    if (vn.previewUrl) { URL.revokeObjectURL(vn.previewUrl); vn.previewUrl = null; }
+    if (vp.key === "rec") vpReset();
+    vn.state = "idle"; vn.pcm = []; vn.chunks = []; vn.segDone = null;
+    vn.elapsedMs = 0; vn.segStart = 0; vn.heights = [];
+    vn.waveformCache = null; vn.previewSec = 0; vn.sending = false;
+    const root = $("#vn-rec");
+    if (root) root.classList.add("hidden");
+  }
+
+  function chatVoiceTeardown() {
+    vnReset();
+    vpReset();
+    vnUrls.forEach((u) => { try { URL.revokeObjectURL(u); } catch (e) { /* ignore */ } });
+    vnUrls.clear();
+  }
+
+  async function vnAcquire() {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    vn.stream = stream;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      vn.audioCtx = new AC();
+      vn.analyser = vn.audioCtx.createAnalyser();
+      vn.analyser.fftSize = 256;
+      const src = vn.audioCtx.createMediaStreamSource(stream);
+      src.connect(vn.analyser);
+    } catch (e) {
+      vn.analyser = null;
+    }
+  }
+
+  function vnBeginSegment() {
+    const rec = new MediaRecorder(vn.stream);
+    vn.rec = rec;
+    vn.chunks = [];
+    vn.segDone = new Promise((resolve) => {
+      rec.ondataavailable = (e) => { if (e.data && e.data.size) vn.chunks.push(e.data); };
+      rec.onstop = () => resolve(new Blob(vn.chunks, { type: rec.mimeType || "audio/webm" }));
+    });
+    rec.start(250);
+    vn.segStart = Date.now();
+  }
+
+  async function vnEndSegment() {
+    if (vn.rec && vn.segStart) {
+      vn.elapsedMs += Date.now() - vn.segStart;
+      vn.segStart = 0;
+    }
+    const rec = vn.rec;
+    if (!rec || rec.state === "inactive") { vn.rec = null; return null; }
+    const done = vn.segDone;
+    try { rec.stop(); } catch (e) { /* ignore */ }
+    vn.rec = null;
+    try { return await done; } catch (e) { return null; }
+  }
+
+  function vnSampleWave() {
+    if (vn.heights.length !== VN_BARS) vn.heights = VN_WAVE_BASE.slice();
+    let level = 0.2;
+    try {
+      if (vn.analyser) {
+        const data = new Uint8Array(vn.analyser.frequencyBinCount);
+        vn.analyser.getByteFrequencyData(data);
+        let sum = 0;
+        for (let i = 2; i < 40 && i < data.length; i++) sum += data[i] || 0;
+        level = Math.max(0.16, Math.min(1, (sum / 38) / 150));
+      } else {
+        level = 0.25 + Math.random() * 0.45;
+      }
+    } catch (e) { level = 0.2; }
+    vn.heights.push(level);
+    vn.heights.shift();
+  }
+
+  function vnStartTimer() {
+    vnStopTimer();
+    vn.timer = setInterval(() => {
+      if (vn.state !== "recording") return;
+      vnSampleWave();
+      paintVoice();
+    }, 120);
+  }
+
+  async function vnStart() {
+    if (vn.state !== "idle" || vn.sending) return;
+    if (!state.chat) return;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
-      vtStatus("Recording is not supported in this browser. Use Choose audio file instead.", true);
+      toast("Recording is not supported in this browser.");
+      return;
+    }
+    chatVoiceTeardown();
+    try {
+      await vnAcquire();
+      vn.pcm = []; vn.elapsedMs = 0; vn.heights = VN_WAVE_BASE.slice();
+      vn.state = "recording";
+      vnBeginSegment();
+      vnStartTimer();
+      paintVoice();
+      const log = $("#chat-log");
+      if (log) scrollChat(log);
+    } catch (e) {
+      vnReset();
+      toast("Microphone not available: " + (e.message || e.name || "denied"));
+    }
+  }
+
+  async function vnPause() {
+    if (vn.state !== "recording") return;
+    vn.state = "pausing";
+    paintVoice();
+    const blob = await vnEndSegment();
+    vnReleaseMic();
+    if (blob && blob.size) {
+      try { vn.pcm.push(await audioBlobToPcm(blob)); }
+      catch (e) { toast("Could not convert the recording: " + (e.message || "unknown error")); }
+    }
+    const pcm = concatPcm(vn.pcm);
+    vn.waveformCache = waveformOf(pcm);
+    vn.previewSec = pcm.length / VN_RATE;
+    if (vp.key === "rec") vpReset();
+    if (vn.previewUrl) { URL.revokeObjectURL(vn.previewUrl); vn.previewUrl = null; }
+    vn.state = "paused";
+    paintVoice();
+  }
+
+  async function vnResume() {
+    if (vn.state !== "paused") return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+      toast("Recording is not supported in this browser.");
       return;
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      vt.stream = stream;
-      vt.chunks = [];
-      const rec = new MediaRecorder(stream);
-      vt.recorder = rec;
-      rec.ondataavailable = (e) => { if (e.data && e.data.size) vt.chunks.push(e.data); };
-      rec.onstop = async () => {
-        vtStopTimer();
-        try { stream.getTracks().forEach((t) => t.stop()); } catch {}
-        vt.stream = null; vt.recorder = null;
-        const blob = new Blob(vt.chunks, { type: rec.mimeType || "audio/webm" });
-        vt.chunks = [];
-        if (!blob.size) { vtStatus("No audio was recorded.", true); return; }
-        vtStatus("Converting recording…");
-        try {
-          const wav = await audioBlobToWav(blob);
-          vtUseClip(wav, "Recording");
-        } catch (e) {
-          vtStatus("Could not convert the recording: " + (e.message || "unknown error"), true);
-        }
-      };
-      rec.start();
-      vt.started = Date.now();
-      $("#vt-timer").textContent = "0:00";
-      $("#vt-record").classList.add("hidden");
-      $("#vt-stop").classList.remove("hidden");
-      vtStatus("Recording… tap Stop when done.");
-      vt.timer = setInterval(() => {
-        $("#vt-timer").textContent = fmtElapsed((Date.now() - vt.started) / 1000);
-      }, 250);
+      await vnAcquire();
+      if (vp.key === "rec") vpReset();
+      if (vn.previewUrl) { URL.revokeObjectURL(vn.previewUrl); vn.previewUrl = null; }
+      vn.state = "recording";
+      vnBeginSegment();
+      vnStartTimer();
+      paintVoice();
     } catch (e) {
-      vtStatus("Microphone not available: " + (e.message || e.name || "denied"), true);
+      toast("Microphone not available: " + (e.message || e.name || "denied"));
     }
   }
 
-  function vtStop() {
-    if (vt.recorder && vt.recorder.state !== "inactive") vt.recorder.stop();
-    $("#vt-stop").classList.add("hidden");
-    $("#vt-record").classList.remove("hidden");
+  function vnPreviewToggle() {
+    if (vn.state === "preview") {
+      vpStop();
+      vn.state = "paused";
+      paintVoice();
+      return;
+    }
+    if (vn.state !== "paused") return;
+    const pcm = concatPcm(vn.pcm);
+    if (!pcm.length) { toast("Nothing recorded yet."); return; }
+    if (!vn.previewUrl) vn.previewUrl = URL.createObjectURL(encodeWavPcm(pcm, VN_RATE));
+    vn.state = "preview";
+    if (vp.key === "rec" && vp.audio) {
+      if (vp.audio.ended || vp.audio.currentTime >= (vp.audio.duration || 0) - 0.05) vp.audio.currentTime = 0;
+      vp.audio.play().catch(() => {});
+      vpStartLoop();
+      paintVoice();
+      return;
+    }
+    void vpPlay("rec", () => Promise.resolve(vn.previewUrl), () => { vn.state = "paused"; paintVoice(); });
   }
 
-  async function vtSend() {
-    if (!vt.wav || vt.sending) return;
-    vt.sending = true;
-    const btn = $("#vt-send");
-    const old = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = "Sending…";
-    vtStatus("Sending to MiMo… this can take a few seconds.");
+  async function vnSend() {
+    if (vn.sending || vn.state === "idle" || vn.state === "pausing") return;
+    if (!state.chat) return;
+    vn.sending = true;
+    const before = vn.state;
+    if (before === "preview") vpStop();
+    if (vp.key === "rec") vpReset();
+    vn.state = "sending";
+    paintVoice();
+    if (before === "recording") {
+      const blob = await vnEndSegment();
+      vnReleaseMic();
+      if (blob && blob.size) {
+        try { vn.pcm.push(await audioBlobToPcm(blob)); }
+        catch (e) { toast("Could not convert the recording: " + (e.message || "unknown error")); }
+      }
+    }
+    const pcm = concatPcm(vn.pcm);
+    if (!pcm.length) {
+      toast("No audio was recorded.");
+      vn.sending = false;
+      vnReset();
+      return;
+    }
+    const wav = encodeWavPcm(pcm, VN_RATE);
+    const durationMs = Math.round((pcm.length / VN_RATE) * 1000);
+    const waveform = waveformOf(pcm);
+    const input = $("#chat-input");
+    const text = String((input && input.value) || "").trim();
     try {
-      const b64 = await new Promise((res, rej) => {
-        const r = new FileReader();
-        r.onload = () => { const s = String(r.result || ""); res(s.slice(s.indexOf(",") + 1)); };
-        r.onerror = () => rej(new Error("could not read the audio"));
-        r.readAsDataURL(vt.wav);
-      });
-      const data = await api("/api/tests/audio", {
-        method: "POST",
-        body: JSON.stringify({ audio_base64: b64, format: "wav", prompt: $("#vt-prompt").value || "" }),
-      });
-      const panel = $("#vt-result-panel");
-      panel.classList.remove("hidden");
-      $("#vt-answer").innerHTML = mdToHtml(data.text || "(empty reply)");
-      const bits = [data.model || "model", `${Number(data.elapsed_seconds || 0).toFixed(1)}s`];
-      if (data.completion_tokens) bits.push(`${data.prompt_tokens} in / ${data.completion_tokens} out tokens`);
-      $("#vt-meta").textContent = bits.join(" · ");
-      vtStatus("Answer received.");
-      panel.scrollIntoView({ behavior: "smooth", block: "start" });
+      const b64 = await b64FromBlob(wav);
+      await sendChatTurn(text, { b64, ms: durationMs, waveform });
     } catch (e) {
-      vtStatus("Send failed: " + (e.message || "unknown error"), true);
-    } finally {
-      vt.sending = false;
-      btn.disabled = !vt.wav;
-      btn.textContent = old;
+      toast("Could not send the voice note: " + (e.message || "unknown error"));
+    }
+    vn.sending = false;
+    vnReset();
+  }
+
+  // ---------- painting the recorder panel and sent voice bubbles ----------
+  function paintRec() {
+    const root = $("#vn-rec");
+    if (!root) return;
+    if (vn.state === "idle") { root.classList.add("hidden"); return; }
+    root.classList.remove("hidden");
+    const recording = vn.state === "recording";
+    const preview = vn.state === "preview";
+    const sending = vn.state === "sending";
+    const paused = vn.state === "paused" || vn.state === "pausing";
+    const recSec = Math.max(0.1, vnElapsed() / 1000);
+    const totalSec = preview ? Math.max(0.1, vn.previewSec || recSec) : recSec;
+    const cur = preview && vp.audio ? Math.min(totalSec, vp.audio.currentTime || 0) : 0;
+    const q = (n) => root.querySelector(`[data-vn="${n}"]`);
+    let title = "Recording", sub = "Speak now...", icon = "dot";
+    if (paused) { title = "Paused"; sub = "Recording paused"; icon = "pause"; }
+    else if (preview) { title = "Playing"; sub = "Playing your voice note"; icon = "bars"; }
+    else if (sending) { title = "Sending"; sub = "Sending your voice note..."; icon = "bars"; }
+    q("pill-t").textContent = title;
+    q("sub").textContent = sub;
+    const pic = q("pill-ic");
+    const icKey = `pill:${icon}`;
+    if (pic && pic.dataset.ic !== icKey) {
+      pic.dataset.ic = icKey;
+      pic.innerHTML = icon === "dot" ? '<span class="vn-pill-dot"></span>' : (VN_ICON[icon] || "");
+    }
+    const dot = q("dot");
+    if (dot) dot.hidden = !recording;
+    q("time").textContent = preview ? `${fmtElapsed(cur)} / ${fmtElapsed(totalSec)}` : fmtElapsed(recSec);
+    const main = q("main");
+    if (main) {
+      main.hidden = sending;
+      vnSetIcon(main, recording || preview ? "pause" : "play");
+      main.setAttribute("aria-label", recording ? "Pause recording" : preview ? "Pause playback" : "Listen to recording");
+    }
+    const micBtn = q("mic");
+    if (micBtn) micBtn.hidden = !paused || vn.state === "pausing";
+    const sendBtn = q("send");
+    if (sendBtn) sendBtn.hidden = !(recording || paused) || vn.state === "pausing";
+    const speed = q("speed");
+    if (speed) { speed.hidden = !preview; speed.textContent = `${vp.rate}x`; }
+    const check = q("check");
+    if (check) check.hidden = true;
+    const prog = q("progress");
+    if (prog) {
+      prog.hidden = !preview;
+      const fill = q("prog");
+      if (fill && preview) fill.style.width = `${Math.round((cur / totalSec) * 100)}%`;
+    }
+    const heights = recording ? vn.heights : (vn.waveformCache || vn.heights);
+    paintWave(q("wave"), heights, preview ? cur / totalSec : 0);
+    q("hints").textContent = recording
+      ? "Pause recording · Send voice note"
+      : preview
+        ? "Pause playback · Playback progress · Playback speed"
+        : sending ? "Sending your voice note" : "Listen to recording · Continue recording · Send voice note";
+  }
+
+  function paintMsgVoice(el, msg) {
+    const voice = (msg.meta || {}).voice || {};
+    const dur = Math.max(0.1, (Number(voice.duration_ms) || 0) / 1000);
+    const key = `msg-${msg.id}`;
+    const mine = vp.key === key;
+    const loading = mine && vp.loading;
+    const playing = mine && vp.audio && !vp.audio.paused && !vp.audio.ended;
+    const t = mine && vp.audio ? Math.min(dur, vp.audio.currentTime || 0) : 0;
+    const ended = mine && vp.audio && (vp.audio.ended || t >= dur - 0.04);
+    const started = t > 0.04 && !ended;
+    const active = playing || loading || started;
+    const q = (n) => el.querySelector(`[data-vn="${n}"]`);
+    q("pill-t").textContent = active ? "Playing" : "Sent";
+    q("sub").textContent = active ? (loading ? "Loading your voice note..." : "Playing your voice note") : "Voice note sent";
+    const pic = q("pill-ic");
+    const icKey = active ? "pill:bars" : "pill:checkCircle";
+    if (pic && pic.dataset.ic !== icKey) {
+      pic.dataset.ic = icKey;
+      pic.innerHTML = VN_ICON[active ? "bars" : "checkCircle"] || "";
+    }
+    const dot = q("dot");
+    if (dot) dot.hidden = true;
+    q("time").textContent = active ? `${fmtElapsed(t)} / ${fmtElapsed(dur)}` : fmtElapsed(dur);
+    const main = q("main");
+    if (main) {
+      vnSetIcon(main, playing || loading ? "pause" : "play");
+      main.setAttribute("aria-label", playing ? "Pause playback" : "Play voice note");
+    }
+    const micBtn = q("mic");
+    if (micBtn) micBtn.hidden = true;
+    const sendBtn = q("send");
+    if (sendBtn) sendBtn.hidden = true;
+    const speed = q("speed");
+    if (speed) { speed.hidden = !(playing || started); speed.textContent = `${vp.rate}x`; }
+    const check = q("check");
+    if (check) check.hidden = active;
+    const prog = q("progress");
+    if (prog) {
+      prog.hidden = !(playing || started);
+      const fill = q("prog");
+      if (fill && !prog.hidden) fill.style.width = `${Math.round((t / dur) * 100)}%`;
+    }
+    const heights = (Array.isArray(voice.waveform) && voice.waveform.length) ? voice.waveform : VN_WAVE_BASE;
+    paintWave(q("wave"), heights, (playing || started) ? t / dur : 0);
+    q("hints").textContent = active
+      ? "Pause playback · Playback progress · Playback speed"
+      : "Play voice note · Delivered (seen)";
+  }
+
+  function paintVoice() {
+    paintRec();
+    if (vp.key && vp.key.startsWith("msg-")) {
+      const el = document.querySelector(`.vn-msg[data-vn-key="${vp.key}"]`);
+      const chat = state.chat;
+      if (el && chat) {
+        const id = Number(vp.key.slice(4));
+        const msg = chat.messages.find((m) => Number(m.id) === id);
+        if (msg) paintMsgVoice(el, msg);
+      }
     }
   }
 
-  function bindVoiceTests() {
-    if (vt.bound || !$("#vt-record")) return;
-    vt.bound = true;
-    $("#vt-record").addEventListener("click", () => void vtStart());
-    $("#vt-stop").addEventListener("click", vtStop);
-    $("#vt-send").addEventListener("click", () => void vtSend());
-    $("#vt-pick").addEventListener("click", () => $("#vt-file").click());
-    $("#vt-file").addEventListener("change", async () => {
-      const f = $("#vt-file").files && $("#vt-file").files[0];
-      $("#vt-file").value = "";
-      if (!f) return;
-      if (f.size > 60 * 1024 * 1024) { vtStatus("That file is too large. Choose one under 60 MB.", true); return; }
-      vtStatus(`Converting ${f.name}…`);
-      try {
-        const wav = await audioBlobToWav(f);
-        vtUseClip(wav, f.name);
-      } catch (e) {
-        vtStatus("Could not read that audio file: " + (e.message || "unknown format"), true);
+  function buildVoiceWrap(msg) {
+    const el = document.createElement("div");
+    el.className = "vn-wrap vn-msg";
+    el.dataset.vnKey = `msg-${msg.id}`;
+    el.innerHTML = `
+      <div class="vn-head">
+        <div class="vn-pill"><span class="vn-pill-ic" data-vn="pill-ic"></span><span data-vn="pill-t"></span></div>
+        <div class="vn-sub" data-vn="sub"></div>
+      </div>
+      <div class="vn-bubble">
+        <div class="vn-bubble-top"><span class="vn-rec-dot" data-vn="dot" hidden></span><span class="vn-time" data-vn="time"></span></div>
+        <div class="vn-controls">
+          <button type="button" class="vn-circle vn-main" data-vn="main" data-vn-act="main" aria-label="Play voice note"></button>
+          <div class="vn-wave" data-vn="wave"></div>
+          <div class="vn-right">
+            <button type="button" class="vn-circle vn-mic" data-vn="mic" data-vn-act="mic" aria-label="Continue recording" hidden>${VN_ICON.mic}</button>
+            <button type="button" class="vn-circle vn-send" data-vn="send" data-vn-act="send" aria-label="Send voice note" hidden>${VN_ICON.send}</button>
+            <button type="button" class="vn-speed" data-vn="speed" data-vn-act="speed" aria-label="Playback speed" hidden>1x</button>
+            <span class="vn-check" data-vn="check" aria-label="Delivered">${VN_ICON.check}</span>
+          </div>
+        </div>
+        <div class="vn-progress" data-vn="progress" data-vn-act="progress" hidden><i data-vn="prog"></i></div>
+        <div class="vn-hints" data-vn="hints"></div>
+      </div>`;
+    paintMsgVoice(el, msg);
+    return el;
+  }
+
+  function bindChatVoice() {
+    const mic = $("#chat-mic");
+    if (mic) mic.addEventListener("click", () => {
+      if (vn.state === "idle") void vnStart();
+      else { const input = $("#chat-input"); if (input) input.focus(); }
+    });
+    const root = $("#vn-rec");
+    if (root) {
+      root.querySelector('[data-vn-act="main"]').addEventListener("click", () => {
+        if (vn.state === "recording") void vnPause();
+        else if (vn.state === "paused" || vn.state === "preview") vnPreviewToggle();
+      });
+      root.querySelector('[data-vn-act="mic"]').addEventListener("click", () => void vnResume());
+      root.querySelector('[data-vn-act="send"]').addEventListener("click", () => void vnSend());
+      const discard = root.querySelector("#vn-discard");
+      if (discard) discard.addEventListener("click", () => { vnReset(); paintVoice(); });
+      root.querySelector('[data-vn-act="speed"]').addEventListener("click", () => vnCycleSpeed("rec"));
+      const prog = root.querySelector('[data-vn-act="progress"]');
+      if (prog) prog.addEventListener("click", (ev) => vnSeek(ev, prog, "rec", vn.previewSec || 0));
+    }
+    const log = $("#chat-log");
+    if (log) log.addEventListener("click", (ev) => {
+      const act = ev.target.closest("[data-vn-act]");
+      if (!act) return;
+      const wrap = act.closest(".vn-msg[data-vn-key]");
+      const chat = state.chat;
+      if (!wrap || !chat) return;
+      const key = wrap.dataset.vnKey;
+      const id = Number(key.slice(4));
+      const msg = chat.messages.find((m) => Number(m.id) === id);
+      if (!msg) return;
+      const kind = act.dataset.vnAct;
+      if (kind === "main") vnToggleMsgPlay(msg, chat);
+      else if (kind === "speed") vnCycleSpeed(key);
+      else if (kind === "progress") {
+        const durSec = (Number(((msg.meta || {}).voice || {}).duration_ms) || 0) / 1000;
+        vnSeek(ev, act, key, durSec);
       }
     });
   }
@@ -3273,7 +3825,6 @@
       } catch (e) { toast(e.message); }
     });
     $("#tb-record").addEventListener("click", toggleRecording);
-    bindVoiceTests();
     window.addEventListener("resize", fitChatScreen);
     if (window.visualViewport) window.visualViewport.addEventListener("resize", fitChatScreen);
     rbBind();

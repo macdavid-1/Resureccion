@@ -56,6 +56,10 @@ LENGTH — ALWAYS SHORT, PICK ONE OF FOUR
 - This applies to every answer, whether or not it starts a mini session. The prose before a mini-session block follows the same rule.
 - Follow the thread. If the owner says "that one", "the second option", "make it cheaper", resolve it against the conversation and the report — do not restart from scratch. If they ask for a rewrite of a part of the report, write that part; never silently change the record.
 
+VOICE NOTES
+- The owner can send a voice note instead of typing, type instead of a voice note, or send both together. When a voice note is attached to the owner's message, listen to it and answer what was said exactly as you would a typed question — same grounding, same length rules.
+- If typed text came with the voice note, treat both as one message. If a part of the voice note is not clear enough to understand, say so plainly and ask the owner to repeat that part.
+
 GOING TO LOOK: MINI SESSIONS
 - Most questions need no mini session. If the record holds what the question needs, answer straight from the record in prose and do NOT output a mini-session block. You decide when live work is needed; never start one for a question the record already answers.
 - Some questions cannot be answered from the finished research: a price or ranking that may have changed, whether a book or category still exists, a phrase nobody searched, a niche this run never touched. Only for those — or when the owner explicitly asks you to go and check something — you START A MINI SESSION: focused, self-directed work with the live browser, free of the research methodology's phases and contracts (the methodology is a reference you may read, not a cage).
@@ -249,12 +253,19 @@ class ChatStore:
                 item = self._chat(row).to_dict()
                 item["message_count"] = int(row["message_count"] or 0)
                 last = conn.execute(
-                    "SELECT role, text FROM report_chat_messages WHERE chat_id = ?"
+                    "SELECT role, text, meta FROM report_chat_messages WHERE chat_id = ?"
                     " ORDER BY id DESC LIMIT 1",
                     (item["id"],),
                 ).fetchone()
+                last_text = str(last["text"]) if last else ""
+                if last is not None and not last_text:
+                    try:
+                        if (json.loads(last["meta"] or "{}") or {}).get("voice"):
+                            last_text = "[voice note]"
+                    except Exception:
+                        pass
                 item["last_message"] = (
-                    {"role": str(last["role"]), "text": str(last["text"])[:240]}
+                    {"role": str(last["role"]), "text": last_text[:240]}
                     if last else None
                 )
                 item["last_at"] = row["last_at"]
@@ -659,7 +670,11 @@ def render_chat_prompt(
         lines = []
         for m in history:
             who = "OWNER" if m.role == "owner" else "ANALYST"
-            lines.append(f"{who}: {m.text}")
+            meta = getattr(m, "meta", None) or {}
+            text = m.text or ""
+            if meta.get("voice"):
+                text = ("[voice note] " + text).strip()
+            lines.append(f"{who}: {text}")
         parts.append(
             "\nCONVERSATION SO FAR (oldest first — this thread is the context "
             "the owner is speaking in):\n" + "\n\n".join(lines)
@@ -680,13 +695,21 @@ async def answer(
     question: str,
     max_tokens: int = 4_000,
     reasoning_effort: str | None = None,
+    audio_data: bytes | None = None,
+    audio_format: str = "wav",
 ) -> tuple[str, int | None]:
     """One analyst turn. Returns (reply text, thought id) in markdown.
 
     The thought id is the owner-visible chain of thought this call opened, so
-    the answer in the conversation can offer its reasoning on tap.
+    the answer in the conversation can offer its reasoning on tap. When the
+    owner sent a voice note, the audio is attached to this same model call so
+    the analyst hears it and answers like a typed message.
     """
     prompt = render_chat_prompt(dossier, history, question)
+    extra: dict[str, Any] = {}
+    if audio_data is not None:
+        extra["audio_data"] = audio_data
+        extra["audio_format"] = audio_format
     reply = await model.call(
         session_id,
         system=CHAT_SYSTEM,
@@ -695,6 +718,7 @@ async def answer(
         max_tokens=max_tokens,
         text_mode=True,
         reasoning_effort=reasoning_effort,
+        **extra,
     )
     text = str(getattr(reply, "raw", "") or "").strip()
     return text, getattr(reply, "thought_id", None)
